@@ -24,6 +24,7 @@ from custom_components.kocom_wallpad.models import DeviceKey, DeviceState
 
 _LIGHT = DeviceKey(DeviceType.LIGHT, 1, 0, SubType.NONE)
 _CUTOFF = DeviceKey(DeviceType.LIGHTCUTOFF, 255, 0, SubType.NONE)
+_SEND_SKIP = "송신 대기 시간 초과로 패킷 전송을 건너뜁니다"
 
 
 def _room(index: int) -> DeviceKey:
@@ -200,6 +201,14 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
                 self._assert_result(query, False)
                 self.assertEqual([], self.connection.sent)
                 self.assertEqual({}, self.gateway._query_observations)
+        self.assertEqual(
+            [
+                f"{_SEND_SKIP} (제어 명령, 1010 ms 대기, 버스 유휴 시간 부족)",
+                f"{_SEND_SKIP} (상태 조회, 2010 ms 대기, 버스 유휴 시간 부족)",
+                f"{_SEND_SKIP} (상태 조회, 2010 ms 대기, 버스 유휴 시간 부족)",
+            ],
+            self._records(logging.DEBUG, _SEND_SKIP),
+        )
 
     async def test_busy_bus_drops_away_exit_restore_without_consuming_pending_state(self) -> None:
         self.connection.idle = False
@@ -312,6 +321,10 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         await self._advance(0.21)
         self._assert_result(light)
         self.assertEqual(1, len(self.connection.sent))
+        self.assertEqual(
+            [f"{_SEND_SKIP} (일괄소등 해제, 1010 ms 대기, 월패드 확인 대기)"],
+            self._records(logging.DEBUG, _SEND_SKIP),
+        )
 
     async def test_cutoff_release_written_when_hold_ends_in_its_last_poll_interval(self) -> None:
         self._enable_cutoff_release()
@@ -329,6 +342,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         await self._advance(0.02)
         self._assert_result(light)
         self.assertEqual([0x01, 0xFF], [packet[6] for packet in self.connection.sent])
+        self._assert_no_record(_SEND_SKIP)
 
     async def test_cutoff_release_follows_base_idle_rule_before_and_after_ack_seen(self) -> None:
         self._enable_cutoff_release()
@@ -431,6 +445,10 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.gateway._pendings)
         self.assertEqual({}, self.gateway._query_observations)
         self.assertEqual(0, self.stats.ignored_queries)
+        self.assertEqual(
+            [f"{_SEND_SKIP} (상태 조회, 2010 ms 대기, 조회 간격 대기)"],
+            self._records(logging.DEBUG, _SEND_SKIP),
+        )
 
     async def test_command_has_no_query_gap_and_live_reports_drop_queued_queries(self) -> None:
         self._report(1, ack=True)

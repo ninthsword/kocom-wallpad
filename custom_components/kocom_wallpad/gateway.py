@@ -827,23 +827,30 @@ class KocomGateway:
         )
 
     async def _async_wait_to_write(
-        self, eligible: Callable[[], bool], *, query: bool = False
+        self, eligible: Callable[[], bool], *, request_label: str, query: bool = False
     ) -> bool:
         """Wait for write admission within one budget, including any query gap."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + (2.0 if query else 1.0)
+        started_at = loop.time()
+        deadline = started_at + (2.0 if query else 1.0)
         while eligible():
             now = loop.time()
             last_activity = self._last_thermostat_activity
-            held = any(timer.when() > now for timer in self._pending_reports.values()) or (
-                query
-                and last_activity is not None
-                and now < last_activity + const.REQUEST_GAP_AFTER_REPORT_SEC
-            )
-            if not held and self.is_idle():
+            if any(timer.when() > now for timer in self._pending_reports.values()):
+                blocking_reason = "월패드 확인 대기"
+            elif query and last_activity is not None and now < last_activity + const.REQUEST_GAP_AFTER_REPORT_SEC:
+                blocking_reason = "조회 간격 대기"
+            elif self.is_idle():
                 return True
+            else:
+                blocking_reason = "버스 유휴 시간 부족"
             if now >= deadline:
-                LOGGER.debug("송신 대기 시간 초과로 패킷 전송을 건너뜁니다")
+                LOGGER.debug(
+                    "송신 대기 시간 초과로 패킷 전송을 건너뜁니다 (%s, %.0f ms 대기, %s)",
+                    request_label,
+                    (now - started_at) * 1000,
+                    blocking_reason,
+                )
                 return False
             await asyncio.sleep(0.01)
         return False
@@ -891,7 +898,7 @@ class KocomGateway:
         if not eligible():
             return
         await asyncio.sleep(1.0)
-        if not await self._async_wait_to_write(eligible):
+        if not await self._async_wait_to_write(eligible, request_label="일괄소등 해제"):
             return
         # This is the existing fork's model-specific recipe, not a status update.
         body = bytes((0x30, 0x9C, 0x00, 0x0E, 0xFF, 0x01, 0x00, 0x66)) + b"\xff" * 8
@@ -918,7 +925,9 @@ class KocomGateway:
                     if item.action == "status_query":
                         success = False
                         if await self._async_wait_to_write(
-                            lambda item=item: self._is_current_status_query(item), query=True
+                            lambda item=item: self._is_current_status_query(item),
+                            request_label="상태 조회",
+                            query=True,
                         ):
                             try:
                                 packet, _, _ = self.controller.generate_command(
@@ -945,7 +954,10 @@ class KocomGateway:
                         if not self._is_current_action(item):
                             break
                         LOGGER.debug("명령 '%s' 송신 전 유휴 상태를 최대 1.0초 기다립니다", item.action)
-                        if not await self._async_wait_to_write(lambda item=item: self._is_current_action(item)):
+                        if not await self._async_wait_to_write(
+                            lambda item=item: self._is_current_action(item),
+                            request_label="제어 명령",
+                        ):
                             break
 
                         # Refresh state-dependent bytes after admission on every attempt.
