@@ -66,13 +66,19 @@ class ThermostatBusStats:
     missing_acks: int = 0
     ignored_queries: int = 0
     possible_reverts: int = 0
+    late_query_reports: int = 0
+    command_reverts: int = 0
 
 
 @dataclass(slots=True)
 class _QueryObservation:
     timer: asyncio.TimerHandle
+    started_at: float
+    watch_late_report: bool
     acknowledged: bool = False
     written: bool = False
+    ignored: bool = False
+    late_report_at: float | None = None
 
 
 class _PendingWaiter:
@@ -88,6 +94,27 @@ class _PendingWaiter:
         self.key = key
         self.predicate = predicate
         self.future: asyncio.Future[DeviceState | Literal[False]] = loop.create_future()
+
+
+@dataclass(slots=True)
+class _CommandWatch:
+    packet: bytes
+    waiter: _PendingWaiter
+    previous: ThermostatSettings
+    deadline: float
+    thermostat_acknowledged: bool = False
+    confirmed_report: tuple[ThermostatSettings, bytes] | None = None
+    wallpad_acknowledged: bool = False
+    written: bool = False
+    reverted: bool = False
+
+
+def _describe_thermostat_settings(settings: ThermostatSettings) -> str:
+    mode, preset, target = settings
+    return (
+        f"{'난방' if mode == HVACMode.HEAT else '꺼짐'}, "
+        f"{'외출' if preset == PRESET_AWAY else '외출 해제'}, {target:g} °C"
+    )
 
 
 class EntityRegistry:
@@ -185,6 +212,9 @@ class KocomGateway:
         self._last_thermostat_activity: float | None = None
         self._pending_reports: dict[tuple[int, bytes], asyncio.TimerHandle] = {}
         self._query_observations: dict[int, _QueryObservation] = {}
+        self._query_ownership: dict[int, float] = {}
+        self._answer_holds: dict[int, float] = {}
+        self._command_watches: dict[int, _CommandWatch] = {}
 
     async def async_start(self) -> None:
         self._stopping = False
@@ -234,13 +264,19 @@ class KocomGateway:
         room = frame.dev_room
         stats = self.thermostat_bus_stats
 
+        if kind == "report":
+            self._query_ownership.pop(room, None)
+            self._answer_holds.pop(room, None)
+        elif kind == "thermostat_ack" and frame.command == 0x3A:
+            if (deadline := self._query_ownership.pop(room, None)) is not None and now < deadline:
+                self._answer_holds[room] = now + const.BUS_HOLD_SEC
+
         if kind in ("report", "wallpad_query", "thermostat_ack"):
-            observation = self._query_observations.get(room)
-            if observation is not None and now < observation.timer.when():
-                if kind in ("report", "wallpad_query"):
-                    self._discard_query_observation(room)
-                elif frame.command == 0x3A:
-                    observation.acknowledged = True
+            self._observe_query_frame(kind, frame, now)
+        if kind in ("wallpad_command", "wallpad_ack") or (
+            kind == "thermostat_ack" and frame.command == 0x00
+        ):
+            self._observe_command_frame(kind, frame, now)
 
         if kind == "report" and frame.raw[3] & 0x0F != 0x0C:
             stats.retransmissions += 1
@@ -284,39 +320,156 @@ class KocomGateway:
     def on_possible_thermostat_revert(
         self, room: int, previous: ThermostatSettings, reported: ThermostatSettings
     ) -> None:
-        def describe(settings: ThermostatSettings) -> str:
-            mode, preset, target = settings
-            return (
-                f"{'난방' if mode == HVACMode.HEAT else '꺼짐'}, "
-                f"{'외출' if preset == PRESET_AWAY else '외출 해제'}, {target:g} °C"
-            )
-
         stats = self.thermostat_bus_stats
         stats.possible_reverts += 1
         LOGGER.warning(
             "난방 %d번 방 취소 의심: 보고한 설정 %s, 이전 설정 %s (누적 %d회)",
-            room, describe(reported), describe(previous), stats.possible_reverts,
+            room, _describe_thermostat_settings(reported), _describe_thermostat_settings(previous),
+            stats.possible_reverts,
         )
+
+    def _log_command_revert(
+        self, room: int, commanded: ThermostatSettings, reported: ThermostatSettings
+    ) -> None:
+        stats = self.thermostat_bus_stats
+        stats.command_reverts += 1
+        LOGGER.warning(
+            "난방 %d번 방 명령 후 되돌림: 명령 설정 %s, 보고 설정 %s (누적 %d회)",
+            room, _describe_thermostat_settings(commanded), _describe_thermostat_settings(reported),
+            stats.command_reverts,
+        )
+
+    def _observe_command_frame(self, kind: ThermostatFrameKind, frame: PacketFrame, now: float) -> None:
+        room = frame.dev_room
+        watch = self._command_watches.get(room)
+        if watch is not None and now >= watch.deadline:
+            del self._command_watches[room]
+            watch = None
+        if kind == "wallpad_ack":
+            if (
+                watch is not None
+                and watch.confirmed_report is not None
+                and frame.payload == watch.confirmed_report[1]
+            ):
+                watch.wallpad_acknowledged = True
+            return
+        if watch is not None:
+            if kind == "wallpad_command" and frame.raw == watch.packet:
+                return
+            if kind == "thermostat_ack" and frame.payload[:3] == watch.packet[10:13]:
+                watch.thermostat_acknowledged = True
+                return
+            del self._command_watches[room]
+        self._end_late_query_report(room)
+
+    @staticmethod
+    def _thermostat_settings(dev: DeviceState | None) -> ThermostatSettings | None:
+        if dev is None or not isinstance(dev.state, dict):
+            return None
+        mode = dev.state.get("hvac_mode")
+        preset = dev.state.get("preset_mode")
+        target = dev.state.get("target_temp")
+        if mode in (HVACMode.HEAT, HVACMode.OFF) and isinstance(preset, str) and isinstance(target, (int, float)):
+            return cast(HVACMode, mode), preset, target
+        return None
+
+    def _observe_command_report(self, dev: DeviceState) -> None:
+        room = dev.key.room_index
+        watch = self._command_watches.get(room)
+        if watch is None:
+            return
+        if asyncio.get_running_loop().time() >= watch.deadline:
+            del self._command_watches[room]
+            return
+        raw = getattr(dev, "_packet", None)
+        if not isinstance(raw, bytes) or len(raw) != const.PACKET_LEN or raw[3] & 0x0F != 0x0C:
+            return
+        settings = self._thermostat_settings(dev)
+        if settings is None:
+            return
+        if (confirmed := watch.confirmed_report) is None:
+            # The live state has already hit the waiter, even during send().
+            future = watch.waiter.future
+            if future.done() and not future.cancelled() and future.result() is dev:
+                if settings == watch.previous:
+                    del self._command_watches[room]
+                else:
+                    watch.confirmed_report = (settings, PacketFrame(raw).payload)
+        elif settings != confirmed[0]:
+            del self._command_watches[room]
+            if watch.thermostat_acknowledged and watch.wallpad_acknowledged and settings == watch.previous:
+                watch.reverted = True
+                if watch.written:
+                    self._log_command_revert(room, confirmed[0], settings)
 
     def _discard_query_observation(self, room: int) -> None:
         if (observation := self._query_observations.pop(room, None)) is not None:
             observation.timer.cancel()
 
+    def _end_late_query_report(self, room: int) -> None:
+        if (observation := self._query_observations.get(room)) is not None:
+            if observation.ignored:
+                self._discard_query_observation(room)
+            else:
+                observation.watch_late_report = False
+
+    def _observe_query_frame(self, kind: ThermostatFrameKind, frame: PacketFrame, now: float) -> None:
+        room = frame.dev_room
+        observation = self._query_observations.get(room)
+        if observation is None:
+            return
+        if now < observation.started_at + CMD_CONFIRM_TIMEOUT:
+            if kind in ("report", "wallpad_query"):
+                self._discard_query_observation(room)
+            elif kind == "thermostat_ack" and frame.command == 0x3A:
+                observation.acknowledged = True
+        elif kind == "wallpad_query":
+            self._end_late_query_report(room)
+        elif kind == "report":
+            # The reader can run before a due timer, or before send() settles.
+            if not observation.ignored:
+                self._finish_query_observation(room)
+            if (
+                self._query_observations.get(room) is observation
+                and observation.watch_late_report
+                and observation.late_report_at is None
+                and now < observation.started_at + const.QUERY_REPORT_LATE_SEC
+            ):
+                if observation.ignored:
+                    self._log_late_query_report(room, observation.started_at, now)
+                else:
+                    observation.late_report_at = now
+
+    def _log_late_query_report(self, room: int, started_at: float, arrived_at: float) -> None:
+        self._discard_query_observation(room)
+        self.thermostat_bus_stats.late_query_reports += 1
+        LOGGER.debug("난방 %d번 방 조회 응답 지연 (%.0f ms)", room, (arrived_at - started_at) * 1000)
+
     def _finish_query_observation(self, room: int) -> None:
         observation = self._query_observations[room]
         loop = asyncio.get_running_loop()
+        now = loop.time()
         if self._stopping or not self.conn._is_connected():
             self._discard_query_observation(room)
-        elif loop.time() < observation.timer.when():
+        elif now < observation.timer.when():
             observation.timer = loop.call_at(
                 observation.timer.when(), self._finish_query_observation, room
             )
-        elif not observation.acknowledged or observation.written:
+        elif observation.ignored or not observation.acknowledged:
             self._discard_query_observation(room)
-            if observation.acknowledged:
-                stats = self.thermostat_bus_stats
-                stats.ignored_queries += 1
-                LOGGER.debug("난방 %d번 방 조회 무시 (누적 %d회)", room, stats.ignored_queries)
+        elif observation.written:
+            stats = self.thermostat_bus_stats
+            stats.ignored_queries += 1
+            LOGGER.debug("난방 %d번 방 조회 무시 (누적 %d회)", room, stats.ignored_queries)
+            late_until = observation.started_at + const.QUERY_REPORT_LATE_SEC
+            if observation.late_report_at is not None:
+                self._log_late_query_report(room, observation.started_at, observation.late_report_at)
+            elif observation.watch_late_report and now < late_until:
+                observation.timer.cancel()
+                observation.ignored = True
+                observation.timer = loop.call_at(late_until, self._finish_query_observation, room)
+            else:
+                self._discard_query_observation(room)
 
     def _clear_thermostat_bus(self) -> None:
         for timer in self._pending_reports.values():
@@ -325,6 +478,9 @@ class KocomGateway:
             observation.timer.cancel()
         self._pending_reports.clear()
         self._query_observations.clear()
+        self._query_ownership.clear()
+        self._answer_holds.clear()
+        self._command_watches.clear()
         self._last_thermostat_activity = None
 
     async def _read_loop(self) -> None:
@@ -406,7 +562,8 @@ class KocomGateway:
 
     def on_device_state(self, dev: DeviceState) -> None:  
         is_live = not self._restore_mode and self.conn._is_connected()
-        if is_live and self._is_primary_thermostat(dev):
+        is_primary_report = is_live and self._is_primary_thermostat(dev)
+        if is_primary_report:
             self._primary_report_times[dev.key.key] = monotonic()
         availability_changed = False
         if is_live and dev.key.key not in self._live_device_keys:
@@ -426,25 +583,24 @@ class KocomGateway:
                 self.async_signal_new_device(dev.platform),
                 [dev],
             )
-            if is_live:
-                self._notify_pendings(dev)
-            return
-
-        is_live_thermostat_report = (
-            is_live
-            and dev.key.device_type == DeviceType.THERMOSTAT
-            and dev.key.sub_type == SubType.NONE
-            and dev.platform == Platform.CLIMATE
-        )
-        if changed or availability_changed or is_live_thermostat_report:
-            LOGGER.debug("기기 상태를 갱신합니다: %s", dev.key)
-            async_dispatcher_send(
-                self.hass,
-                self.async_signal_device_updated(dev.key.unique_id),
-                dev,
+        else:
+            is_live_thermostat_report = (
+                is_live
+                and dev.key.device_type == DeviceType.THERMOSTAT
+                and dev.key.sub_type == SubType.NONE
+                and dev.platform == Platform.CLIMATE
             )
+            if changed or availability_changed or is_live_thermostat_report:
+                LOGGER.debug("기기 상태를 갱신합니다: %s", dev.key)
+                async_dispatcher_send(
+                    self.hass,
+                    self.async_signal_device_updated(dev.key.unique_id),
+                    dev,
+                )
         if is_live:
             self._notify_pendings(dev)
+            if is_primary_report:
+                self._observe_command_report(dev)
 
     def is_device_available(self, key: DeviceKey) -> bool:
         """A restored state is display-only until a live packet confirms it."""
@@ -838,6 +994,8 @@ class KocomGateway:
             last_activity = self._last_thermostat_activity
             if any(timer.when() > now for timer in self._pending_reports.values()):
                 blocking_reason = "월패드 확인 대기"
+            elif any(hold_until > now for hold_until in self._answer_holds.values()):
+                blocking_reason = "단말기 보고 대기"
             elif query and last_activity is not None and now < last_activity + const.REQUEST_GAP_AFTER_REPORT_SEC:
                 blocking_reason = "조회 간격 대기"
             elif self.is_idle():
@@ -859,21 +1017,58 @@ class KocomGateway:
         self.controller.note_transmitted(packet, item.context)
         room = item.key.room_index
         self._discard_query_observation(room)
+        self._command_watches.pop(room, None)
         loop = asyncio.get_running_loop()
-        observation = _QueryObservation(loop.call_later(
-            CMD_CONFIRM_TIMEOUT, self._finish_query_observation, room
-        ))
+        started_at = loop.time()
+        ack_seen = self.thermostat_bus_stats.ack_seen
+        observation = _QueryObservation(
+            loop.call_at(started_at + CMD_CONFIRM_TIMEOUT, self._finish_query_observation, room),
+            started_at,
+            watch_late_report=ack_seen,
+        )
         self._query_observations[room] = observation
+        # Keep the original timing until the wallpad's first acknowledgement.
+        # Commands already wait for a report or at least 1 s, past the observed
+        # 125 ms thermostat acknowledgement plus the 0.6 s hold.
+        if ack_seen:
+            self._query_ownership[room] = started_at + const.BUS_HOLD_SEC
         try:
             await self.conn.send(packet)
             self._last_tx_monotonic = loop.time()
             observation.written = True
         finally:
+            if not observation.written:
+                self._query_ownership.pop(room, None)
+                self._answer_holds.pop(room, None)
             if self._query_observations.get(room) is observation:
                 if not observation.written:
                     self._discard_query_observation(room)
                 elif self._last_tx_monotonic >= observation.timer.when():
                     self._finish_query_observation(room)
+
+    async def _async_write_command(self, item: _CmdItem, packet: bytes, waiter: _PendingWaiter) -> None:
+        room = item.key.room_index
+        generation = self._connection_generation
+        watch = None
+        if item.key.device_type == DeviceType.THERMOSTAT and 0x00 <= room <= 0xFE:
+            self._end_late_query_report(room)
+            self._command_watches.pop(room, None)
+            if self.thermostat_bus_stats.ack_seen and self.is_device_state_confirmed(item.key):
+                previous = self._thermostat_settings(self.registry.get(item.key))
+                if previous is not None:
+                    deadline = asyncio.get_running_loop().time() + const.REVERT_WATCH_SEC
+                    watch = _CommandWatch(packet, waiter, previous, deadline)
+                    self._command_watches[room] = watch
+        try:
+            await self.conn.send(packet)
+        except BaseException:
+            if watch is not None and self._command_watches.get(room) is watch:
+                del self._command_watches[room]
+            raise
+        if watch is not None and generation == self._connection_generation and not self._stopping and self.conn._is_connected():
+            watch.written = True
+            if watch.reverted and watch.confirmed_report is not None:
+                self._log_command_revert(room, watch.confirmed_report[0], watch.previous)
 
     async def _async_cutoff_release(self, item: _CmdItem, generation: int) -> None:
         """Optionally supplement a confirmed light command in the serialized sender."""
@@ -977,7 +1172,7 @@ class KocomGateway:
                         # same turn; the note stays if the send then fails.
                         self.controller.note_transmitted(packet, item.context)
                         try:
-                            await self.conn.send(packet)
+                            await self._async_write_command(item, packet, waiter)
                         except asyncio.CancelledError:
                             if waiter in self._pendings:
                                 self._pendings.remove(waiter)

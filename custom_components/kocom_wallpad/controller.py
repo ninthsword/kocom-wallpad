@@ -41,7 +41,9 @@ from .models import (
 
 Predicate = Callable[[DeviceState], bool]
 ThermostatSettings = tuple[HVACMode, str, float]
-ThermostatFrameKind = Literal["report", "wallpad_ack", "thermostat_ack", "wallpad_query"]
+ThermostatFrameKind = Literal[
+    "report", "wallpad_ack", "thermostat_ack", "wallpad_query", "wallpad_command"
+]
 
 REV_DT_MAP = {v: k for k, v in DEVICE_TYPE_MAP.items()}
 REV_AC_HVAC_MAP = {v: k for k, v in AIRCONDITIONER_HVAC_MAP.items()}
@@ -159,6 +161,8 @@ class KocomController:
             if transmitted:
                 self._recent_attempts(room, now).append((now, frame.payload[:3]))
             self._note_command(room, now, transmitted, context)
+            if not transmitted and frame.raw[3] == 0xBC and not getattr(self.gateway, "_restore_mode", False):
+                self._notify_thermostat_frame("wallpad_command", frame)
         else:
             self._thermo_queries[room] = now
             if not transmitted and not getattr(self.gateway, "_restore_mode", False):
