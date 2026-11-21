@@ -827,11 +827,11 @@ class KocomGateway:
         )
 
     async def _async_wait_to_write(
-        self, eligible: Callable[[], bool], *, query: bool = False, cutoff: bool = False
+        self, eligible: Callable[[], bool], *, query: bool = False
     ) -> bool:
-        """Admit a write after the thermostat gap and the base idle wait."""
+        """Wait for write admission within one budget, including any query gap."""
         loop = asyncio.get_running_loop()
-        idle_start = loop.time() if cutoff else None
+        deadline = loop.time() + (2.0 if query else 1.0)
         while eligible():
             now = loop.time()
             last_activity = self._last_thermostat_activity
@@ -842,19 +842,9 @@ class KocomGateway:
             )
             if not held and self.is_idle():
                 return True
-            if cutoff:
-                # Skipped only when a poll at or after its budget is still held or busy.
-                if idle_start is not None and now - idle_start >= 1.0:
-                    return False
-            elif held:
-                idle_start = None
-            elif idle_start is None:
-                idle_start = now
-            elif now - idle_start > 1.0:
-                # Ordinary writes still proceed when the base idle budget runs out.
-                if not query:
-                    LOGGER.debug("유휴 상태 대기 시간이 초과되었습니다 (%.2f초)", now - idle_start)
-                return True
+            if now >= deadline:
+                LOGGER.debug("송신 대기 시간 초과로 패킷 전송을 건너뜁니다")
+                return False
             await asyncio.sleep(0.01)
         return False
 
@@ -901,7 +891,7 @@ class KocomGateway:
         if not eligible():
             return
         await asyncio.sleep(1.0)
-        if not await self._async_wait_to_write(eligible, cutoff=True):
+        if not await self._async_wait_to_write(eligible):
             return
         # This is the existing fork's model-specific recipe, not a status update.
         body = bytes((0x30, 0x9C, 0x00, 0x0E, 0xFF, 0x01, 0x00, 0x66)) + b"\xff" * 8

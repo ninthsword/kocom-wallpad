@@ -384,30 +384,39 @@ class KocomController:
         if packet == self._cutoff_release_echo:
             return
 
+        device_type = frame.dev_type
+        # A wallpad B-family request can be echoed as received data.
+        if (
+            device_type in (DeviceType.AIRCONDITIONER, DeviceType.VENTILATION, DeviceType.GASVALVE)
+            and frame.packet_type == 0x0B
+            and frame.src[0] == 0x01
+        ):
+            return
+
         dev_state = None
-        if frame.dev_type == DeviceType.LIGHT:
+        if device_type == DeviceType.LIGHT:
             if frame.dev_room == 0xFF:
                 dev_state = self._handle_cutoff_switch(frame)
             else:
                 dev_state = self._handle_switch(frame)
-        elif frame.dev_type == DeviceType.OUTLET:
+        elif device_type == DeviceType.OUTLET:
             dev_state = self._handle_switch(frame)
-        elif frame.dev_type == DeviceType.THERMOSTAT:
+        elif device_type == DeviceType.THERMOSTAT:
             dev_state = self._handle_thermostat(frame)
-        elif frame.dev_type == DeviceType.AIRCONDITIONER:
+        elif device_type == DeviceType.AIRCONDITIONER:
             dev_state = self._handle_airconditioner(frame)
-        elif frame.dev_type == DeviceType.VENTILATION:
+        elif device_type == DeviceType.VENTILATION:
             dev_state = self._handle_ventilation(frame)
-        elif frame.dev_type == DeviceType.GASVALVE:
+        elif device_type == DeviceType.GASVALVE:
             dev_state = self._handle_gasvalve(frame)
-        elif frame.dev_type == DeviceType.ELEVATOR:
+        elif device_type == DeviceType.ELEVATOR:
             dev_state = self._handle_elevator(frame)
-        elif frame.dev_type == DeviceType.MOTION:
+        elif device_type == DeviceType.MOTION:
             dev_state = self._handle_motion(frame)
-        elif frame.dev_type == DeviceType.AIRQUALITY:
+        elif device_type == DeviceType.AIRQUALITY:
             dev_state = self._handle_airquality(frame)
         else:
-            LOGGER.debug("처리할 수 없는 기기 유형입니다: %s (raw=%s)", frame.dev_type.name, frame.raw.hex())
+            LOGGER.debug("처리할 수 없는 기기 유형입니다: %s (raw=%s)", device_type.name, frame.raw.hex())
             return
 
         if not dev_state:

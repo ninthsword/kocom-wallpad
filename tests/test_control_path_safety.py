@@ -453,6 +453,8 @@ _REPORTS = {
     "ac_off": "aa5530bc000100390200000001001b1800005c0d0d",
     "vent_on": "aa5530bc0001004800001102800007230200f40d0d",
     "vent_off": "aa5530bc00010048000000010000060000003c0d0d",
+    # Synthetic D-family gas status with the device address first.
+    "gas_closed": "aa5530dc002c0101000200000000000000003c0d0d",
     "elevator_down": "aa5530bc0001004400000182000000000000b40d0d",
     "elevator_arrival": "aa5530bc0001004400000331320000000000970d0d",
     "motion_on": "aa5530bc0001006000040000000000000000510d0d",
@@ -460,6 +462,16 @@ _REPORTS = {
     "airquality_status": "aa5530bc00010098010023110258012c19328c0d0d",
     "airquality_query": "aa5530bc00010098013a050003200000001e060d0d",
 }
+
+
+_CONTROL_ECHO_CASES = (
+    (DeviceKey(DeviceType.AIRCONDITIONER, 2, 0, SubType.NONE),
+     "set_hvac", {"hvac_mode": "cool"}, "ac_on"),
+    (DeviceKey(DeviceType.VENTILATION, 0, 0, SubType.NONE),
+     "set_preset", {"preset_mode": "auto"}, "vent_on"),
+    (DeviceKey(DeviceType.GASVALVE, 1, 0, SubType.NONE),
+     "turn_off", {}, "gas_closed"),
+)
 
 
 def _light_report(room: int, values: bytes) -> bytes:
@@ -700,6 +712,16 @@ class ProtocolFixtureTests(unittest.TestCase):
     def assert_device(self, state, device_type, room, subtype, platform):
         self.assertEqual(DeviceKey(device_type, room, 0, subtype), state.key)
         self.assertEqual(platform, state.platform)
+
+    def test_control_requests_do_not_publish_device_reports(self):
+        for key, action, kwargs, _ in _CONTROL_ECHO_CASES:
+            with self.subTest(device_type=key.device_type):
+                packet, _, _ = self.controller.generate_command(key, action, **kwargs)
+                self.states.clear()
+                self.controller._device_storage.clear()
+                self.controller.feed(packet)
+                self.assertEqual({}, self.controller._device_storage)
+                self.assertEqual([], self.states)
 
     def test_cutoff_report_has_separate_readonly_identity(self):
         states = self.report("cutoff_on")
@@ -981,6 +1003,19 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.controller._dispatch_packet(self.packet)
         self.assertTrue(self.gateway.is_device_state_confirmed(self.key))
         self.assertTrue(self.gateway.is_device_available(self.key))
+
+    async def test_saved_control_echo_does_not_restore_state(self):
+        self.key, action, kwargs, report_name = _CONTROL_ECHO_CASES[0]
+        self.entity_id = "climate.air_conditioner_2"
+        self.packet, _, _ = self.gateway.controller.generate_command(self.key, action, **kwargs)
+        store = types.SimpleNamespace(async_get_stored_state=Mock(return_value=self.stored_state))
+        await self._restore(store)
+        self.assertIsNone(self.gateway.registry.get(self.key))
+        self.assertFalse(self.gateway.is_device_state_confirmed(self.key))
+
+        self.packet = bytes.fromhex(_REPORTS[report_name])
+        await self._restore(store)
+        self._assert_restored()
 
     async def test_legacy_store_restores_identical_packet_and_device_storage(self):
         await self._restore(types.SimpleNamespace(
@@ -1274,6 +1309,30 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
             self.gateway.async_send_action(self._state().key, "turn_on"), timeout=0.2
         ))
         self.assertEqual([], self.gateway._pendings)
+
+    async def test_control_echo_waits_for_compatible_device_report(self):
+        sent = asyncio.Event()
+        self.connection.on_send = lambda _packet: sent.set()
+        self.gateway._task_sender = asyncio.create_task(self.gateway._sender_loop())
+        for key, action, kwargs, report_name in _CONTROL_ECHO_CASES:
+            with self.subTest(device_type=key.device_type):
+                sent.clear()
+                task = asyncio.create_task(self.gateway.async_send_action(key, action, **kwargs))
+                await asyncio.wait_for(sent.wait(), 0.5)
+                self.assertEqual(1, len(self.gateway._pendings))
+                waiter = self.gateway._pendings[0]
+                self.gateway.controller.feed(self.connection.sent[-1])
+                self.assertFalse(waiter.future.done())
+                self.assertFalse(self.gateway.is_device_state_confirmed(key))
+                self.assertIsNone(self.gateway.registry.get(key))
+
+                report = bytes.fromhex(_REPORTS[report_name])
+                self.gateway.controller.feed(report)
+                self.assertTrue(await asyncio.wait_for(task, 0.5))
+                self.assertTrue(self.gateway.is_device_state_confirmed(key))
+                state = self.gateway.registry.get(key)
+                assert state is not None
+                self.assertEqual(report, state._packet)
 
     async def test_timeout_cleans_waiter_and_returns_failure(self):
         self.gateway.controller.generate_command = lambda *_args, **_kwargs: (b"x", lambda _dev: False, 0.001)

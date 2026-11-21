@@ -176,6 +176,49 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self._assert_result(task)
         self.assertEqual([31], [packet[12] for packet in self.connection.sent])
 
+    async def test_busy_bus_drops_action_and_queries_without_writing(self) -> None:
+        self.connection.idle = False
+        self._report(3)
+        self._make_stale(3)
+        light = self._light()
+        await self._advance()
+        await self._advance(0.99)
+        self.assertFalse(light.done())
+        await self._advance(0.02)
+        self._assert_result(light, False)
+        self.assertEqual([], self.connection.sent)
+        self.assertEqual([], self.gateway._pendings)
+
+        intents: tuple[tuple[int, Literal["bootstrap", "refresh"]], ...] = ((2, "bootstrap"), (3, "refresh"))
+        for room, intent in intents:
+            with self.subTest(intent=intent):
+                query = self._query(room, intent)
+                await self._advance()
+                await self._advance(1.99)
+                self.assertFalse(query.done())
+                await self._advance(0.02)
+                self._assert_result(query, False)
+                self.assertEqual([], self.connection.sent)
+                self.assertEqual({}, self.gateway._query_observations)
+
+    async def test_busy_bus_drops_away_exit_restore_without_consuming_pending_state(self) -> None:
+        self.connection.idle = False
+        self._report(1, 22, ack=True)
+        self._report(1, 10, ack=True, away=True)
+        self._report(1, 10, ack=True)
+        await self._advance()
+        item = self.gateway._active_item
+        assert item is not None and item.restore is not None
+        self.assertTrue(self.gateway._is_current_restore(item))
+
+        await self._advance(1.01)
+        self.assertTrue(item.future.done())
+        self.assertIs(item.future.result(), False)
+        self.assertEqual([], self.connection.sent)
+        self.assertEqual([], self.gateway._pendings)
+        self.assertTrue(self.gateway.controller.is_restore_pending(1, item.restore))
+        self.assertEqual(22, self.gateway.controller.home_target(1))
+
     async def test_retry_rechecks_hold_and_recognizes_the_failed_attempt_echo(self) -> None:
         self._report(1, ack=True)
 
@@ -212,10 +255,11 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
             await self._advance(0.3)
             self.gateway.controller.feed(_frame(1, 31, code=code))
         await self._advance(0.58)
+        self._assert_result(task, False)
         self.assertEqual([], self.connection.sent)
         self.assertEqual(0, self.stats.missing_acks)
         await self._advance(0.03)
-        self._assert_result(task)
+        self.assertEqual([], self.connection.sent)
         self.assertEqual(2, self.stats.retransmissions)
         self.assertEqual(
             ["난방 1번 방 상태 보고 재전송 (누적 1회)", "난방 1번 방 상태 보고 재전송 (누적 2회)"],
@@ -349,7 +393,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(1, 0x3A), (2, 0x3A)], [(p[6], p[9]) for p in self.connection.sent])
         self.assertTrue(self.gateway.is_device_state_confirmed(_room(2)))
 
-    async def test_query_gap_tracks_report_and_ack_and_has_no_separate_cap(self) -> None:
+    async def test_query_gap_tracks_report_and_ack_within_admission_budget(self) -> None:
         self._ack(1)
         self._report(1)
         query = self._query(2)
@@ -357,18 +401,36 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         await self._advance(0.61)
         self.assertEqual(1, self.stats.missing_acks)
         self.assertEqual([], self.connection.sent)
-        for _ in range(3):
-            await self._advance(0.3)
-            self._report(1, ack=True)
-            await self._advance(0.55)
-            self.assertEqual([], self.connection.sent)
-        await self._advance(0.1)
+        await self._advance(0.3)
         self._ack(1)
         await self._advance(0.98)
         self.assertEqual([], self.connection.sent)
         await self._advance(0.03)
         self._assert_result(query)
         self.assertEqual([0x3A], [packet[9] for packet in self.connection.sent])
+
+    async def test_query_does_not_block_following_action_under_repeated_reports(self) -> None:
+        self._report(1, ack=True)
+        waiter = gateway._PendingWaiter(_room(2), lambda _dev: True, asyncio.get_running_loop())
+        query = asyncio.create_task(self.gateway._async_send_status_query(
+            _room(2), self.gateway._connection_generation, waiter=waiter
+        ))
+        light = self._light()
+        await self._advance()
+        for _ in range(3):
+            await self._advance(0.5)
+            self._report(1, ack=True)
+            self.assertEqual([], self.connection.sent)
+            self.assertFalse(query.done())
+
+        await self._advance(0.51)
+        self._assert_result(query, False)
+        self._assert_result(light)
+        self.assertEqual([(0x0E, 0)], [(packet[5], packet[9]) for packet in self.connection.sent])
+        self.assertFalse(waiter.future.done())
+        self.assertEqual([], self.gateway._pendings)
+        self.assertEqual({}, self.gateway._query_observations)
+        self.assertEqual(0, self.stats.ignored_queries)
 
     async def test_command_has_no_query_gap_and_live_reports_drop_queued_queries(self) -> None:
         self._report(1, ack=True)
