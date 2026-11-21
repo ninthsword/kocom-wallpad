@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, Literal, cast
 
+from homeassistant.components.climate.const import PRESET_AWAY, HVACMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import Event, HomeAssistant, callback
@@ -16,6 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import restore_state
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
+from . import const
 from .const import (
     BOOTSTRAP_REQUERY_INTERVAL,
     CMD_CONFIRM_TIMEOUT,
@@ -31,7 +33,12 @@ from .const import (
     DeviceType,
     SubType,
 )
-from .controller import KocomController
+from .controller import (
+    KocomController,
+    PacketFrame,
+    ThermostatFrameKind,
+    ThermostatSettings,
+)
 from .models import DeviceKey, DeviceState
 from .transport import AsyncConnection
 
@@ -45,8 +52,27 @@ class _CmdItem:
     future: asyncio.Future[bool] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
     context: object | None = None
     query_intent: Literal["bootstrap", "refresh"] = "bootstrap"
+    query_waiter: _PendingWaiter | None = None
     # Identity of the pending thermostat restore this item belongs to.
     restore: int | None = None
+
+
+@dataclass(slots=True)
+class ThermostatBusStats:
+    """Thermostat bus observations retained for an entry during this Home Assistant run."""
+
+    ack_seen: bool = False
+    retransmissions: int = 0
+    missing_acks: int = 0
+    ignored_queries: int = 0
+    possible_reverts: int = 0
+
+
+@dataclass(slots=True)
+class _QueryObservation:
+    timer: asyncio.TimerHandle
+    acknowledged: bool = False
+    written: bool = False
 
 
 class _PendingWaiter:
@@ -155,6 +181,10 @@ class KocomGateway:
         self._connection_generation: int = 0
         self._bootstrap_scheduled_generation: int | None = None
         self._bootstrap_registry_keys: set[DeviceKey] = set()
+        self.thermostat_bus_stats = ThermostatBusStats()
+        self._last_thermostat_activity: float | None = None
+        self._pending_reports: dict[tuple[int, bytes], asyncio.TimerHandle] = {}
+        self._query_observations: dict[int, _QueryObservation] = {}
 
     async def async_start(self) -> None:
         self._stopping = False
@@ -169,6 +199,8 @@ class KocomGateway:
 
     async def async_stop(self, event: Event | None = None) -> None:
         self._stopping = True
+        self._clear_thermostat_bus()
+        self.controller.clear_change_record()
         LOGGER.info("게이트웨이를 종료합니다: %s:%s", self.host, self.port or "")
         if self._task_reader:
             self._task_reader.cancel()
@@ -190,6 +222,110 @@ class KocomGateway:
 
     def is_idle(self) -> bool:
         return self.conn.idle_since() >= IDLE_GAP_SEC
+
+    def on_thermostat_frame(
+        self, kind: ThermostatFrameKind, frame: PacketFrame
+    ) -> tuple[float, bool] | None:
+        """Observe a live bus frame and tell the controller when a pending report is new."""
+        if self._stopping or not self.conn._is_connected():
+            return None
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        room = frame.dev_room
+        stats = self.thermostat_bus_stats
+
+        if kind in ("report", "wallpad_query", "thermostat_ack"):
+            observation = self._query_observations.get(room)
+            if observation is not None and now < observation.timer.when():
+                if kind in ("report", "wallpad_query"):
+                    self._discard_query_observation(room)
+                elif frame.command == 0x3A:
+                    observation.acknowledged = True
+
+        if kind == "report" and frame.raw[3] & 0x0F != 0x0C:
+            stats.retransmissions += 1
+            LOGGER.debug("난방 %d번 방 상태 보고 재전송 (누적 %d회)", room, stats.retransmissions)
+
+        if kind == "wallpad_ack" or (kind == "report" and stats.ack_seen):
+            self._last_thermostat_activity = now
+            # A frame may be processed before a due timer gets its turn.
+            for key, timer in tuple(self._pending_reports.items()):
+                if timer.when() <= now:
+                    self._expire_report(key)
+            key = (room, frame.payload)
+            previous = self._pending_reports.pop(key, None)
+            if previous is not None:
+                previous.cancel()
+            if kind == "wallpad_ack":
+                stats.ack_seen = True
+            else:
+                self._pending_reports[key] = loop.call_at(
+                    now + const.BUS_HOLD_SEC, self._expire_report, key
+                )
+                return now, previous is None
+        return None
+
+    def _expire_report(self, key: tuple[int, bytes]) -> None:
+        timer = self._pending_reports.pop(key)
+        timer.cancel()
+        if self._stopping or not self.conn._is_connected():
+            return
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if now < timer.when():
+            self._pending_reports[key] = loop.call_at(timer.when(), self._expire_report, key)
+            return
+        room, payload = key
+        stats = self.thermostat_bus_stats
+        stats.missing_acks += 1
+        LOGGER.warning("난방 %d번 방 월패드 확인 없음 (누적 %d회)", room, stats.missing_acks)
+        self.controller.watch_thermostat_revert(room, payload, now + const.REVERT_WATCH_SEC)
+
+    def on_possible_thermostat_revert(
+        self, room: int, previous: ThermostatSettings, reported: ThermostatSettings
+    ) -> None:
+        def describe(settings: ThermostatSettings) -> str:
+            mode, preset, target = settings
+            return (
+                f"{'난방' if mode == HVACMode.HEAT else '꺼짐'}, "
+                f"{'외출' if preset == PRESET_AWAY else '외출 해제'}, {target:g} °C"
+            )
+
+        stats = self.thermostat_bus_stats
+        stats.possible_reverts += 1
+        LOGGER.warning(
+            "난방 %d번 방 취소 의심: 보고한 설정 %s, 이전 설정 %s (누적 %d회)",
+            room, describe(reported), describe(previous), stats.possible_reverts,
+        )
+
+    def _discard_query_observation(self, room: int) -> None:
+        if (observation := self._query_observations.pop(room, None)) is not None:
+            observation.timer.cancel()
+
+    def _finish_query_observation(self, room: int) -> None:
+        observation = self._query_observations[room]
+        loop = asyncio.get_running_loop()
+        if self._stopping or not self.conn._is_connected():
+            self._discard_query_observation(room)
+        elif loop.time() < observation.timer.when():
+            observation.timer = loop.call_at(
+                observation.timer.when(), self._finish_query_observation, room
+            )
+        elif not observation.acknowledged or observation.written:
+            self._discard_query_observation(room)
+            if observation.acknowledged:
+                stats = self.thermostat_bus_stats
+                stats.ignored_queries += 1
+                LOGGER.debug("난방 %d번 방 조회 무시 (누적 %d회)", room, stats.ignored_queries)
+
+    def _clear_thermostat_bus(self) -> None:
+        for timer in self._pending_reports.values():
+            timer.cancel()
+        for observation in self._query_observations.values():
+            observation.timer.cancel()
+        self._pending_reports.clear()
+        self._query_observations.clear()
+        self._last_thermostat_activity = None
 
     async def _read_loop(self) -> None:
         try:
@@ -234,6 +370,7 @@ class KocomGateway:
         connection_generation: int,
         *,
         intent: Literal["bootstrap", "refresh"] = "bootstrap",
+        waiter: _PendingWaiter | None = None,
     ) -> bool:
         item = _CmdItem(
             key=key,
@@ -241,6 +378,7 @@ class KocomGateway:
             kwargs={},
             connection_generation=connection_generation,
             query_intent=intent,
+            query_waiter=waiter,
         )
         return await self._async_queue_item(item)
 
@@ -327,6 +465,7 @@ class KocomGateway:
             return
         self._connection_generation += 1
         self._resolve_pending(False)
+        self._clear_thermostat_bus()
         self.controller.clear_change_record()
         if self._connection_available and not connected:
             # A new socket session must receive a fresh physical report before
@@ -484,10 +623,10 @@ class KocomGateway:
         The wait happens here, after the sender has settled the query item, so
         the shared sender queue is never held by it.
         """
-        # Register before queueing: a room can answer in the same turn as the send.
-        waiter = self._register_confirmation(key, lambda _dev: True)
+        # The sender registers this only after admission, just before writing.
+        waiter = _PendingWaiter(key, lambda _dev: True, asyncio.get_running_loop())
         try:
-            if await self._async_send_status_query(key, connection_generation):
+            if await self._async_send_status_query(key, connection_generation, waiter=waiter):
                 with contextlib.suppress(asyncio.TimeoutError):
                     await self._wait_for_confirmation(waiter, CMD_CONFIRM_TIMEOUT)
         finally:
@@ -657,6 +796,7 @@ class KocomGateway:
     def _is_current_status_query(self, item: _CmdItem) -> bool:
         return (
             not item.future.done()
+            and not self._stopping
             and self.conn._is_connected()
             and item.connection_generation == self._connection_generation
             and (
@@ -686,6 +826,58 @@ class KocomGateway:
             and (item.restore is None or self._is_current_restore(item))
         )
 
+    async def _async_wait_to_write(
+        self, eligible: Callable[[], bool], *, query: bool = False, cutoff: bool = False
+    ) -> bool:
+        """Admit a write after the thermostat gap and the base idle wait."""
+        loop = asyncio.get_running_loop()
+        idle_start = loop.time() if cutoff else None
+        while eligible():
+            now = loop.time()
+            last_activity = self._last_thermostat_activity
+            held = any(timer.when() > now for timer in self._pending_reports.values()) or (
+                query
+                and last_activity is not None
+                and now < last_activity + const.REQUEST_GAP_AFTER_REPORT_SEC
+            )
+            if not held and self.is_idle():
+                return True
+            if cutoff:
+                # Skipped only when a poll at or after its budget is still held or busy.
+                if idle_start is not None and now - idle_start >= 1.0:
+                    return False
+            elif held:
+                idle_start = None
+            elif idle_start is None:
+                idle_start = now
+            elif now - idle_start > 1.0:
+                # Ordinary writes still proceed when the base idle budget runs out.
+                if not query:
+                    LOGGER.debug("유휴 상태 대기 시간이 초과되었습니다 (%.2f초)", now - idle_start)
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def _async_write_status_query(self, item: _CmdItem, packet: bytes) -> None:
+        self.controller.note_transmitted(packet, item.context)
+        room = item.key.room_index
+        self._discard_query_observation(room)
+        loop = asyncio.get_running_loop()
+        observation = _QueryObservation(loop.call_later(
+            CMD_CONFIRM_TIMEOUT, self._finish_query_observation, room
+        ))
+        self._query_observations[room] = observation
+        try:
+            await self.conn.send(packet)
+            self._last_tx_monotonic = loop.time()
+            observation.written = True
+        finally:
+            if self._query_observations.get(room) is observation:
+                if not observation.written:
+                    self._discard_query_observation(room)
+                elif self._last_tx_monotonic >= observation.timer.when():
+                    self._finish_query_observation(room)
+
     async def _async_cutoff_release(self, item: _CmdItem, generation: int) -> None:
         """Optionally supplement a confirmed light command in the serialized sender."""
         cutoff_key = DeviceKey(DeviceType.LIGHTCUTOFF, 255, 0, SubType.NONE)
@@ -709,21 +901,15 @@ class KocomGateway:
         if not eligible():
             return
         await asyncio.sleep(1.0)
-        if not eligible():
+        if not await self._async_wait_to_write(eligible, cutoff=True):
             return
-        start = asyncio.get_running_loop().time()
-        while not self.is_idle():
-            if not eligible() or asyncio.get_running_loop().time() - start >= 1.0:
-                return
-            await asyncio.sleep(0.01)
         # This is the existing fork's model-specific recipe, not a status update.
         body = bytes((0x30, 0x9C, 0x00, 0x0E, 0xFF, 0x01, 0x00, 0x66)) + b"\xff" * 8
         packet = b"\xaa\x55" + body + bytes((sum(body) & 0xFF, 0x0D, 0x0D))
         try:
-            if eligible() and self.is_idle():
-                self.controller.note_transmitted(packet, cutoff_release=True)
-                await self.conn.send(packet)
-                self._last_tx_monotonic = asyncio.get_running_loop().time()
+            self.controller.note_transmitted(packet, cutoff_release=True)
+            await self.conn.send(packet)
+            self._last_tx_monotonic = asyncio.get_running_loop().time()
         except (OSError, RuntimeError, TimeoutError) as err:
             LOGGER.warning("일괄소등 해제 추가 송신에 실패했습니다: %s", err)
 
@@ -740,30 +926,24 @@ class KocomGateway:
                         continue
 
                     if item.action == "status_query":
-                        try:
-                            packet, _, _ = self.controller.generate_command(
-                                item.key, item.action, **item.kwargs
-                            )
-                        except (KeyError, RuntimeError, TypeError, ValueError):
-                            LOGGER.exception("상태 조회 패킷을 생성하지 못했습니다")
-                            if not item.future.done():
-                                item.future.set_result(False)
-                            continue
                         success = False
-                        if self._is_current_status_query(item):
+                        if await self._async_wait_to_write(
+                            lambda item=item: self._is_current_status_query(item), query=True
+                        ):
                             try:
-                                t0 = asyncio.get_running_loop().time()
-                                while not self.is_idle():
-                                    if not self._is_current_status_query(item):
-                                        break
-                                    await asyncio.sleep(0.01)
-                                    if asyncio.get_running_loop().time() - t0 > 1.0:
-                                        break
-                                if self._is_current_status_query(item):
-                                    self.controller.note_transmitted(packet, item.context)
-                                    await self.conn.send(packet)
-                                    self._last_tx_monotonic = asyncio.get_running_loop().time()
-                                    success = True
+                                packet, _, _ = self.controller.generate_command(
+                                    item.key, item.action, **item.kwargs
+                                )
+                            except (KeyError, RuntimeError, TypeError, ValueError):
+                                LOGGER.exception("상태 조회 패킷을 생성하지 못했습니다")
+                                if not item.future.done():
+                                    item.future.set_result(False)
+                                continue
+                            try:
+                                if item.query_waiter is not None:
+                                    self._pendings.append(item.query_waiter)
+                                await self._async_write_status_query(item, packet)
+                                success = True
                             except (OSError, RuntimeError, TimeoutError) as err:
                                 LOGGER.warning("상태 조회 송신에 실패했습니다: %s", err)
                         if not item.future.done():
@@ -775,19 +955,7 @@ class KocomGateway:
                         if not self._is_current_action(item):
                             break
                         LOGGER.debug("명령 '%s' 송신 전 유휴 상태를 최대 1.0초 기다립니다", item.action)
-                        t0 = asyncio.get_running_loop().time()
-                        while not self.is_idle():
-                            if not self._is_current_action(item):
-                                break
-                            await asyncio.sleep(0.01)
-                            if asyncio.get_running_loop().time() - t0 > 1.0:
-                                LOGGER.debug(
-                                    "유휴 상태 대기 시간이 초과되었습니다 (%.2f초)",
-                                    asyncio.get_running_loop().time() - t0,
-                                )
-                                break
-
-                        if not self._is_current_action(item):
+                        if not await self._async_wait_to_write(lambda item=item: self._is_current_action(item)):
                             break
 
                         # Refresh state-dependent bytes after admission on every attempt.

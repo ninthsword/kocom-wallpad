@@ -8,7 +8,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 
 from .const import DOMAIN, PLATFORMS
-from .gateway import KocomGateway
+from .gateway import KocomGateway, ThermostatBusStats
+
+_BUS_STATS = "thermostat_bus_stats"
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -26,10 +28,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     gateway = KocomGateway(hass, entry, host=host, port=port)
     gateway.device_registry_id = parent.id
+    data = hass.data.setdefault(DOMAIN, {})
+    stats = data.setdefault(_BUS_STATS, {})
+    gateway.thermostat_bus_stats = stats.setdefault(entry.entry_id, ThermostatBusStats())
     await gateway.async_get_entity_registry()
     await gateway.async_start()
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = gateway
+    data[entry.entry_id] = gateway
 
     entry.async_on_unload(
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, gateway.async_stop)
@@ -45,3 +50,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         gateway: KocomGateway = hass.data[DOMAIN].pop(entry.entry_id)
         await gateway.async_stop()
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Forget the thermostat bus observations when the entry is removed."""
+    if (data := hass.data.get(DOMAIN)) is not None and (stats := data.get(_BUS_STATS)) is not None:
+        stats.pop(entry.entry_id, None)
