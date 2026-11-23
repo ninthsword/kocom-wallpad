@@ -29,9 +29,13 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(loop, "slow_callback_duration", float("inf")))
         self.enterContext(patch.object(controller, "time", SimpleNamespace(monotonic=lambda: self.now)))
         self.enterContext(patch.object(gateway, "AsyncConnection", _FakeConnection))
+        self._start_gateway()
+        self.logs = self.enterContext(self.assertLogs(const.LOGGER, level="DEBUG"))
+
+    def _start_gateway(self, **data: object) -> None:
         self.gateway = gateway.KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True, data={}),
+            create_autospec(ConfigEntry, instance=True, data=data),
             "test", 1,
         )
         connection = self.gateway.conn
@@ -41,7 +45,6 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._sync_connection_availability()
         self.gateway._task_sender = asyncio.create_task(self.gateway._sender_loop())
         self.stats = self.gateway.thermostat_bus_stats
-        self.logs = self.enterContext(self.assertLogs(const.LOGGER, level="DEBUG"))
 
     async def asyncTearDown(self) -> None:
         if not self.gateway._stopping:
@@ -94,6 +97,26 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
     async def _activate(self) -> None:
         self._feed(self._wallpad_ack(0xFE))
         await self._advance(1.01)
+
+    def test_invalid_stored_waits_fall_back_to_effective_defaults(self) -> None:
+        ack, report = const.CONF_ACK_WAIT, const.CONF_REPORT_WAIT
+        for data, waits in (
+            ({}, (1.0, 5.0)),
+            (None, (1.0, 5.0)),
+            ([1.0, 8.0], (1.0, 5.0)),
+            ({ack: "abc", report: 8}, (1.0, 8.0)),
+            ({ack: 2, report: float("nan")}, (2.0, 5.0)),
+            ({ack: float("inf"), report: 10.5}, (1.0, 5.0)),
+            ({ack: True, report: False}, (1.0, 5.0)),
+            ({ack: 3.0, report: 2.0}, (1.0, 5.0)),
+            ({ack: 0.5, report: 2}, (0.5, 2.0)),
+            ({ack: 3, report: 10}, (3.0, 10.0)),
+        ):
+            with self.subTest(data=data):
+                instance = gateway.KocomGateway(
+                    self.gateway.hass, create_autospec(ConfigEntry, instance=True, data=data), "test", 1
+                )
+                self.assertEqual(waits, (instance.ack_wait, instance.report_wait))
 
     async def test_acknowledged_query_waits_for_its_report_then_obeys_query_gap(self) -> None:
         await self._activate()
@@ -148,7 +171,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         await self._advance()
         await self._advance(0.3)
         self._feed(self._query_ack(0))
-        await self._advance(2.54)
+        await self._advance(4.54)
         self.assertFalse(light.done())
         await self._advance(0.02)
         self._assert_result(light)
@@ -202,34 +225,37 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                 self.connection.idle = True
                 if wallpad_holds:
                     self._feed(_frame(room))
-                    for _ in range(8):
+                    for _ in range(13):
                         await self._advance(0.4)
                         self._feed(_frame(room))
                     await self._advance(0.31)
                     self._assert_result(light, False)
                     self.assertIn("월패드 확인 대기", self._messages(logging.DEBUG, "송신 대기 시간 초과")[-1])
                 else:
-                    await self._advance(2.49)
+                    await self._advance(4.49)
                     self.assertFalse(light.done())
                     await self._advance(0.02)
                     self._assert_result(light)
         self.assertEqual([0x36, 0x0E, 0x36], [packet[5] for packet in self.connection.sent])
 
     async def test_late_report_before_report_deadline_does_not_count_as_ignored(self) -> None:
+        self._feed(_frame(1, 22), self._wallpad_ack(1, 22))
+        self.gateway._primary_report_times[_room(1).key] -= const.THERMOSTAT_STALE_AFTER + 1.0
         await self._activate()
-        self.now = 102.0
-        query = self._query(0)
+        query = asyncio.create_task(self.gateway._async_send_status_query(
+            _room(1), self.gateway._connection_generation, intent="refresh"
+        ))
         await self._advance()
         self._assert_result(query)
-        await self._advance(0.15)
-        self._feed(self._query_ack(0))
+        await self._advance(0.171)
+        self._feed(self._query_ack(1))
         self.assertEqual(0, self.stats.ignored_queries)
-        self.now = 103.178
-        self._feed(_frame(0), self._wallpad_ack(0))
+        await self._advance(2.917)
+        self._feed(_frame(1), self._wallpad_ack(1))
         self.assertEqual((0, 1), (self.stats.ignored_queries, self.stats.late_query_reports))
         self.assertEqual(
-            ["난방 0번 방 조회 응답 지연 (1178 ms)"],
-            self._messages(logging.DEBUG, "난방 0번 방 조회"),
+            ["난방 1번 방 조회 응답 지연 (3088 ms)"],
+            self._messages(logging.DEBUG, "난방 1번 방 조회"),
         )
         await self._advance(1.0)
         self.assertEqual({}, self.gateway._query_observations)
@@ -277,7 +303,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                 await self._advance(1.01)
                 self.assertEqual(0, self.stats.ignored_queries)
                 if competing is None:
-                    await self._advance(2.0)
+                    await self._advance(4.0)
                     self.assertEqual(1, self.stats.ignored_queries)
                 else:
                     self._feed(competing)
@@ -294,7 +320,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         ))
         await self._advance()
         self._feed(self._query_ack(0))
-        await self._advance(3.01)
+        await self._advance(5.01)
         self.assertEqual(1, self.stats.ignored_queries)
         await self._advance(0.16)
         await self._advance(0.16)
@@ -311,43 +337,53 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((1, 0), (self.stats.ignored_queries, self.stats.late_query_reports))
 
     async def test_answered_command_waits_for_a_slow_report_with_decoded_settings_and_context(self) -> None:
-        self._feed(_frame(0), self._wallpad_ack(0))
+        self._feed(_frame(1, 22), self._wallpad_ack(1, 22))
         context = object()
         command = asyncio.create_task(self.gateway.async_send_action(
-            _room(0), "set_temperature", context=context, target_temp=31
+            _room(1), "set_temperature", context=context, target_temp=25
         ))
         await self._advance()
-        await self._advance(0.123)
-        self._feed(_frame(0, 31, code=0xDC))
+        await self._advance(0.274)
+        self._feed(_frame(1, 25, code=0xDC))
         await self._advance(0.5)
         self._feed(self.connection.sent[0])
-        await self._advance(1.408)
+        await self._advance(2.324)
         self.assertFalse(command.done())
         self.assertEqual(1, len(self.connection.sent))
-        self._feed(_frame(0, 31, mode=0x10), _frame(0, 31, code=0xDC, from_wallpad=True, mode=0x10))
+        self._feed(_frame(1, 25, mode=0x10), _frame(1, 25, code=0xDC, from_wallpad=True, mode=0x10))
         await self._advance()
         self._assert_result(command)
-        state = self.gateway.registry.get(_room(0))
+        state = self.gateway.registry.get(_room(1))
         assert state is not None
         self.assertEqual("integration", state._change_label["source"])
         self.assertIs(context, state._change_label["context"])
         self.assertEqual(1, self.stats.late_command_reports)
         self.assertEqual(
-            ["난방 0번 방 명령 응답 지연 (2031 ms)"], self._messages(logging.DEBUG, "명령 응답 지연")
+            ["난방 1번 방 명령 응답 지연 (3098 ms)"], self._messages(logging.DEBUG, "명령 응답 지연")
         )
+        self.assertEqual([], self._messages(logging.WARNING, "명령 보고 없음"))
+        self.assertEqual(
+            ["명령 'set_temperature' 송신 전 유휴 상태를 최대 6.0초 기다립니다"],
+            self._messages(logging.DEBUG, "송신 전 유휴 상태"),
+        )
+        self.assertEqual(set(), self.gateway._after_command_queries)
+        self.assertEqual(1, len(self.connection.sent))
 
     async def test_acknowledged_commands_without_reports_queue_one_read_for_a_confirmed_room(self) -> None:
         self._feed(_frame(0))
         first, second = self._command(0, 31), self._command(0, 30)
         await self._advance()
+        started_at = self.now
+        await self._advance(0.274)
         self._feed(_frame(0, 31, code=0xDC))
-        await self._advance(2.99)
+        await self._advance(4.716)
         self.assertFalse(first.done())
-        await self._advance(0.02)
+        self.now = started_at + 5.0
+        await self._advance()
         self._assert_result(first, False)
         self.assertEqual(1, self.gateway._tx_queue.qsize())
         self._feed(_frame(0, 30, code=0xDC))
-        await self._advance(3.01)
+        await self._advance(5.01)
         self._assert_result(second, False)
         self.assertTrue(self.gateway.is_device_state_confirmed(_room(0)))
         self.assertEqual([(0xBC, 0, 0), (0xBC, 0, 0), (0xBC, 0, 0x3A)], [
@@ -355,6 +391,108 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(2, self.stats.missing_command_reports)
         self.assertEqual(2, len(self._messages(logging.WARNING, "명령 보고 없음")))
+
+    async def test_report_wait_uses_saved_entry_value(self) -> None:
+        for report_wait, elapsed, succeeds in ((3.0, 3.098, False), (8.0, 7.0, True)):
+            with self.subTest(report_wait=report_wait):
+                await self.gateway.async_stop()
+                self._start_gateway(**{const.CONF_REPORT_WAIT: report_wait})
+                self._feed(_frame(1, 22))
+                command = self._command(1, 25)
+                await self._advance()
+                await self._advance(0.274)
+                self._feed(_frame(1, 25, code=0xDC))
+                await self._advance(elapsed - 0.274)
+                self.assertIs(command.done(), not succeeds)
+                self._feed(_frame(1, 25))
+                await self._advance()
+                self._assert_result(command, succeeds)
+                self.assertEqual(0 if succeeds else 1, self.stats.missing_command_reports)
+                self.assertEqual(1 if succeeds else 0, self.stats.late_command_reports)
+                self.assertIn(
+                    f"명령 'set_temperature' 송신 전 유휴 상태를 최대 {1.0 + report_wait:.1f}초 기다립니다",
+                    self._messages(logging.DEBUG, "송신 전 유휴 상태"),
+                )
+
+    async def test_configured_ack_wait_bounds_bus_hold_and_retransmission(self) -> None:
+        await self.gateway.async_stop()
+        self._start_gateway(**{const.CONF_ACK_WAIT: 2.0})
+        query = self._query(0)
+        await self._advance()
+        self._assert_result(query)
+        light = self._light()
+        await self._advance()
+        await self._advance(1.99)
+        self.assertFalse(light.done())
+        await self._advance(0.02)
+        self._assert_result(light)
+        self.assertEqual(
+            ["명령 'turn_on' 송신 전 유휴 상태를 최대 6.0초 기다립니다"],
+            self._messages(logging.DEBUG, "송신 전 유휴 상태"),
+        )
+
+        command = self._command(1)
+        await self._advance()
+        await self._advance(1.99)
+        self.assertEqual([], self._messages(logging.WARNING, "응답을 확인하지 못했습니다"))
+        await self._advance(0.02)
+        self.assertEqual(1, len(self._messages(logging.WARNING, "응답을 확인하지 못했습니다")))
+        await self._advance(gateway.SEND_RETRY_GAP + 0.01)
+        self.assertEqual([0xBC, 0xBD], [packet[3] for packet in self.connection.sent[2:]])
+        self._feed(_frame(1, 31, code=0xDD), _frame(1, 31))
+        await self._advance()
+        self._assert_result(command)
+
+    async def test_configured_ack_wait_accepts_query_ack_after_one_second(self) -> None:
+        await self.gateway.async_stop()
+        self._start_gateway(**{const.CONF_ACK_WAIT: 2.0})
+        query = self._query(0)
+        await self._advance()
+        self._assert_result(query)
+        await self._advance(1.5)
+        self._feed(self._query_ack(0))
+        light = self._light()
+        await self._advance()
+        await self._advance(0.51)
+        self.assertFalse(light.done())
+        await self._advance(2.99)
+        self._assert_result(light)
+        self.assertEqual(1, self.stats.ignored_queries)
+
+    async def test_away_exit_with_late_owned_ack_keeps_context_and_home_target(self) -> None:
+        for ack_wait in (1.0, 3.0):
+            with self.subTest(ack_wait=ack_wait):
+                await self.gateway.async_stop()
+                self._start_gateway(**{const.CONF_ACK_WAIT: ack_wait})
+                self._feed(_frame(1, 22), _frame(1, 15, away=True))
+                self.assertEqual(22.0, self.gateway.controller.home_target(1))
+                context = object()
+                command = asyncio.create_task(self.gateway.async_send_action(
+                    _room(1), "set_temperature", context=context, target_temp=25
+                ))
+                await self._advance()
+                written_at = self.now
+                if ack_wait == 1.0:
+                    self.connection.idle = False
+                    await self._advance(1.01)
+                    await self._advance(gateway.SEND_RETRY_GAP + 0.01)
+                    self.assertEqual(2, len(self._messages(logging.DEBUG, "송신 전 유휴 상태")))
+                    self.assertEqual(1, len(self.connection.sent))
+                self.now = written_at + 2.5
+                self._feed(_frame(1, 25, code=0xDC))
+                await self._advance()
+                self.assertFalse(command.done())
+                self.now = written_at + 3.1
+                self._feed(_frame(1, 25))
+                await self._advance()
+                self._assert_result(command)
+                state = self.gateway.registry.get(_room(1))
+                assert state is not None
+                self.assertEqual("integration", state._change_label["source"])
+                self.assertIs(context, state._change_label["context"])
+                self.assertEqual(25.0, self.gateway.controller.home_target(1))
+                self.assertEqual({}, self.gateway.controller._pending_restores)
+                self.assertEqual(1, len(self.connection.sent))
 
     async def test_unanswered_command_increments_sequence_and_rejects_wrong_or_late_acks(self) -> None:
         command = self._command(0)

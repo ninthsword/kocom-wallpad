@@ -65,6 +65,22 @@ class ThermostatEchoTests(unittest.TestCase):
         self.assertEqual(["integration", "integration", "wallpad"], [label["source"] for label in labels])
         self.assertIs(context, labels[0]["context"])
 
+    def test_configured_ack_wait_extends_recent_attempt_attribution(self) -> None:
+        sink = offline._StateSink()
+        parser = controller.KocomController(SimpleNamespace(ack_wait=3.0, on_device_state=sink.on_device_state))
+        now = 100.0
+        context = object()
+        with patch.object(controller, "time", SimpleNamespace(monotonic=lambda: now)):
+            parser.feed(_frame(3))
+            parser.note_transmitted(_frame(3, 26, from_wallpad=True, current=0), context)
+            now += 2.5
+            parser.feed(_frame(3, 26, code=0xDC) + _frame(3, 26))
+            now += 0.6
+            parser.feed(_frame(3, 26, code=0xDC) + _frame(3, 27))
+        labels = offline._labels(sink.states)
+        self.assertEqual(["integration", "wallpad"], [label["source"] for label in labels])
+        self.assertIs(context, labels[0]["context"])
+
     def test_retransmitted_wallpad_command_notifies_and_labels_like_a_first_one(self) -> None:
         class Sink(offline._StateSink):
             def __init__(self) -> None:
@@ -202,7 +218,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self._make_stale(3)
         light = self._light()
         await self._advance()
-        await self._advance(3.99)
+        await self._advance(5.99)
         self.assertFalse(light.done())
         await self._advance(0.02)
         self._assert_result(light, False)
@@ -214,7 +230,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(intent=intent):
                 query = self._query(room, intent)
                 await self._advance()
-                await self._advance(4.99)
+                await self._advance(6.99)
                 self.assertFalse(query.done())
                 await self._advance(0.02)
                 self._assert_result(query, False)
@@ -222,9 +238,9 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({}, self.gateway._query_observations)
         self.assertEqual(
             [
-                f"{_SEND_SKIP} (제어 명령, 4010 ms 대기, 버스 유휴 시간 부족)",
-                f"{_SEND_SKIP} (상태 조회, 5010 ms 대기, 버스 유휴 시간 부족)",
-                f"{_SEND_SKIP} (상태 조회, 5010 ms 대기, 버스 유휴 시간 부족)",
+                f"{_SEND_SKIP} (제어 명령, 6010 ms 대기, 버스 유휴 시간 부족)",
+                f"{_SEND_SKIP} (상태 조회, 7010 ms 대기, 버스 유휴 시간 부족)",
+                f"{_SEND_SKIP} (상태 조회, 7010 ms 대기, 버스 유휴 시간 부족)",
             ],
             self._records(logging.DEBUG, _SEND_SKIP),
         )
@@ -239,7 +255,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         assert item is not None and item.restore is not None
         self.assertTrue(self.gateway._is_current_restore(item))
 
-        await self._advance(4.01)
+        await self._advance(6.01)
         self.assertTrue(item.future.done())
         self.assertIs(item.future.result(), False)
         self.assertEqual([], self.connection.sent)
@@ -355,14 +371,14 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         await self._advance(0.06)
         self.assertFalse(light.done())
         self.assertEqual(1, len(self.connection.sent))
-        for _ in range(9):
+        for _ in range(14):
             await self._advance(0.4)
             self._report(1)
         await self._advance(0.41)
         self._assert_result(light)
         self.assertEqual(1, len(self.connection.sent))
         self.assertEqual(
-            [f"{_SEND_SKIP} (일괄소등 해제, 4010 ms 대기, 월패드 확인 대기)"],
+            [f"{_SEND_SKIP} (일괄소등 해제, 6010 ms 대기, 월패드 확인 대기)"],
             self._records(logging.DEBUG, _SEND_SKIP),
         )
 
@@ -374,8 +390,8 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         await self._advance(0.95)
         self._report(1)
         await self._advance(0.06)
-        for _ in range(8):
-            await self._advance(0.425)
+        for _ in range(12):
+            await self._advance(0.45)
             self._report(1)
         await self._advance(0.59)
         self.assertFalse(light.done())
@@ -397,7 +413,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
                 await self._advance()
                 self.connection.idle = False
                 await self._advance(1.01)
-                await self._advance(3.99)
+                await self._advance(5.99)
                 self.assertFalse(light.done())
                 self.connection.idle = turns_idle
                 await self._advance(0.02)
@@ -475,7 +491,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         ))
         light = self._light()
         await self._advance()
-        for _ in range(9):
+        for _ in range(13):
             await self._advance(0.5)
             self._report(1, ack=True)
             self.assertEqual([], self.connection.sent)
@@ -490,7 +506,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({}, self.gateway._query_observations)
         self.assertEqual(0, self.stats.ignored_queries)
         self.assertEqual(
-            [f"{_SEND_SKIP} (상태 조회, 5010 ms 대기, 조회 간격 대기)"],
+            [f"{_SEND_SKIP} (상태 조회, 7010 ms 대기, 조회 간격 대기)"],
             self._records(logging.DEBUG, _SEND_SKIP),
         )
 
@@ -523,12 +539,12 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self._assert_result(bootstrap)
         self.assertFalse(refresh.done())
         self.assertFalse(self.gateway.is_device_state_confirmed(_room(1)))
-        await self._advance(2.99)
+        await self._advance(4.99)
         self.assertEqual(0, self.stats.ignored_queries)
         await self._advance(0.02)
         self._assert_result(refresh)
         self.assertEqual(1, self.stats.ignored_queries)
-        await self._advance(3.01)
+        await self._advance(5.0)
         self.assertEqual(2, self.stats.ignored_queries)
         self.assertEqual(
             ["난방 1번 방 조회 무시 (누적 1회)", "난방 2번 방 조회 무시 (누적 2회)"],
@@ -548,7 +564,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self.connection.on_send = reply
         tasks = [self._query(room) for room in range(1, 5)]
         await self._advance()
-        await self._advance(3.01)
+        await self._advance(5.01)
         await self._advance(1.01)
         for task in tasks:
             self._assert_result(task)
@@ -559,7 +575,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         await self._advance()
         self._assert_result(replacement)
         self.assertIsNot(original, self.gateway._query_observations[4])
-        await self._advance(3.02)
+        await self._advance(5.02)
         self.assertEqual(0, self.stats.ignored_queries)
 
         self.connection.on_send = reply
@@ -568,7 +584,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self._assert_result(interrupted)
         self.connection.connected = False
         self.gateway._sync_connection_availability()
-        await self._advance(3.1)
+        await self._advance(5.1)
         self.assertEqual(0, self.stats.ignored_queries)
         self._assert_no_record("조회 무시")
 
@@ -581,7 +597,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         query = self._query(1)
         await self._advance()
         self._assert_result(query)
-        await self._advance(3.02)
+        await self._advance(5.02)
         self.assertEqual(0, self.stats.ignored_queries)
         self._assert_no_record("조회 무시")
 
@@ -608,7 +624,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
                 if report:
                     self._report(room)
                 else:
-                    await self._advance(2.0)
+                    await self._advance(4.0)
                     self.assertEqual(0, self.stats.ignored_queries)
                 drain.set()
                 await self._advance()

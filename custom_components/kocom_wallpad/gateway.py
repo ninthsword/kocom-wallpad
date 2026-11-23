@@ -19,7 +19,6 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from . import const
 from .const import (
-    ACK_WAIT_SEC,
     BOOTSTRAP_REQUERY_INTERVAL,
     CMD_CONFIRM_TIMEOUT,
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
@@ -27,13 +26,13 @@ from .const import (
     IDLE_GAP_SEC,
     LOGGER,
     RECV_POLL_SEC,
-    REPORT_WAIT_SEC,
     SEND_RETRY_GAP,
     SEND_RETRY_MAX,
     THERMOSTAT_REFRESH_INTERVAL,
     THERMOSTAT_STALE_AFTER,
     DeviceType,
     SubType,
+    thermostat_waits,
 )
 from .controller import (
     KocomController,
@@ -214,6 +213,7 @@ class KocomGateway:
         self.device_registry_id: str | None = None
         self.host = host
         self.port = port
+        self.ack_wait, self.report_wait, _ = thermostat_waits(getattr(entry, "data", None))
         self.conn = AsyncConnection(host=host, port=port)
         self.controller = KocomController(self)
         self.registry = EntityRegistry()
@@ -283,8 +283,8 @@ class KocomGateway:
 
     def on_thermostat_frame(
         self, kind: ThermostatFrameKind, frame: PacketFrame
-    ) -> tuple[float, bool] | None:
-        """Observe a live bus frame and tell the controller when a pending report is new."""
+    ) -> tuple[float, bool] | Literal[True] | None:
+        """Observe a live bus frame and identify new reports and owned command ACKs."""
         if self._stopping or not self.conn._is_connected():
             return None
         loop = asyncio.get_running_loop()
@@ -292,12 +292,13 @@ class KocomGateway:
         room = frame.dev_room
         stats = self.thermostat_bus_stats
 
+        matched_command_ack = False
         transmission = self._thermostat_writes.get(room)
         if transmission is not None:
             if kind == "report":
                 transmission.hold = None
             elif kind == "thermostat_ack":
-                self._observe_thermostat_answer(transmission, frame, now)
+                matched_command_ack = self._observe_thermostat_answer(transmission, frame, now)
 
         if kind in ("report", "wallpad_query"):
             self._observe_query_frame(kind, frame, now)
@@ -327,12 +328,11 @@ class KocomGateway:
                     now + const.BUS_HOLD_SEC, self._expire_report, key
                 )
                 return now, previous is None
-        return None
+        return True if matched_command_ack else None
 
-    @staticmethod
     def _observe_thermostat_answer(
-        transmission: _ThermostatWrite, frame: PacketFrame, now: float
-    ) -> None:
+        self, transmission: _ThermostatWrite, frame: PacketFrame, now: float
+    ) -> bool:
         packet = transmission.packet
         if (
             len(packet) != const.PACKET_LEN
@@ -341,11 +341,11 @@ class KocomGateway:
             or frame.src != packet[5:7]
             or frame.command != packet[9]
         ):
-            return
+            return False
         same_sequence = frame.raw[3] & 0x0F == packet[3] & 0x0F
         if frame.command == 0x3A:
             if (
-                transmission.hold == "answer" and now <= transmission.started_at + ACK_WAIT_SEC
+                transmission.hold == "answer" and now <= transmission.started_at + self.ack_wait
                 and same_sequence and frame.payload == bytes(8)
             ):
                 transmission.query_acknowledged = True
@@ -353,8 +353,11 @@ class KocomGateway:
         else:
             transmission.hold = None
             ack = transmission.command_ack
-            if ack is not None and not ack.done() and same_sequence and frame.payload[:3] == packet[10:13]:
-                ack.set_result(now)
+            if ack is not None and same_sequence and frame.payload[:3] == packet[10:13]:
+                if not ack.done():
+                    ack.set_result(now)
+                return True
+        return False
 
     def _expire_report(self, key: tuple[int, bytes]) -> None:
         timer = self._pending_reports.pop(key)
@@ -851,7 +854,7 @@ class KocomGateway:
                 key, connection_generation, waiter=waiter, bootstrap_writes=rapid_writes
             ):
                 with contextlib.suppress(asyncio.TimeoutError):
-                    await self._wait_for_confirmation(waiter, REPORT_WAIT_SEC)
+                    await self._wait_for_confirmation(waiter, self.report_wait)
         finally:
             if waiter in self._pendings:
                 self._pendings.remove(waiter)
@@ -1057,25 +1060,28 @@ class KocomGateway:
             and (item.restore is None or self._is_current_restore(item))
         )
 
+    def _write_budget(self, query: bool = False) -> float:
+        return (2.0 if query else 1.0) + self.report_wait
+
     async def _async_wait_to_write(
         self, eligible: Callable[[], bool], *, request_label: str, query: bool = False
     ) -> bool:
         """Wait for write admission within one budget, including any query gap."""
         loop = asyncio.get_running_loop()
         started_at = loop.time()
-        deadline = started_at + (2.0 if query else 1.0) + REPORT_WAIT_SEC
+        deadline = started_at + self._write_budget(query)
         while eligible():
             now = loop.time()
             last_activity = self._last_thermostat_activity
             if any(timer.when() > now for timer in self._pending_reports.values()):
                 blocking_reason = "월패드 확인 대기"
             elif any(
-                write.hold == "answer" and now < write.started_at + ACK_WAIT_SEC
+                write.hold == "answer" and now < write.started_at + self.ack_wait
                 for write in self._thermostat_writes.values()
             ):
                 blocking_reason = "단말기 응답 대기"
             elif any(
-                write.hold == "report" and now < write.started_at + REPORT_WAIT_SEC
+                write.hold == "report" and now < write.started_at + self.report_wait
                 for write in self._thermostat_writes.values()
             ):
                 blocking_reason = "단말기 보고 대기"
@@ -1111,7 +1117,7 @@ class KocomGateway:
         if rapid_writes is not None:
             rapid_writes[room] = transmission
         observation = _QueryObservation(
-            loop.call_at(started_at + REPORT_WAIT_SEC, self._finish_query_observation, room),
+            loop.call_at(started_at + self.report_wait, self._finish_query_observation, room),
             transmission,
             watch_late_report=self.thermostat_bus_stats.ack_seen,
         )
@@ -1172,6 +1178,7 @@ class KocomGateway:
         waiter: _PendingWaiter | None = None
         previous: bytes | None = None
         ack: asyncio.Future[float] | None = None
+        transmission: _ThermostatWrite | None = None
         attempt = 0
         started_at = 0.0
 
@@ -1186,7 +1193,7 @@ class KocomGateway:
             if ack is not None and ack.done():
                 arrived_at = ack.result()
                 # Only an attempt with a retry still available can accept an ACK during admission.
-                if attempt < SEND_RETRY_MAX or arrived_at <= started_at + ACK_WAIT_SEC:
+                if attempt < SEND_RETRY_MAX or arrived_at <= started_at + self.ack_wait:
                     return arrived_at
             return None
 
@@ -1194,7 +1201,7 @@ class KocomGateway:
             for next_attempt in range(1, SEND_RETRY_MAX + 1):
                 if not eligible():
                     break
-                LOGGER.debug("명령 '%s' 송신 전 유휴 상태를 최대 4.0초 기다립니다", item.action)
+                LOGGER.debug("명령 '%s' 송신 전 유휴 상태를 최대 %.1f초 기다립니다", item.action, self._write_budget())
                 if not await self._async_wait_to_write(eligible, request_label="제어 명령") or not eligible():
                     break
                 try:
@@ -1223,7 +1230,7 @@ class KocomGateway:
                         return False
                 else:
                     self._last_tx_monotonic = loop.time()
-                    remaining = started_at + ACK_WAIT_SEC - loop.time()
+                    remaining = started_at + self.ack_wait - loop.time()
                     if not ack.done() and not waiter.future.done() and remaining > 0:
                         await asyncio.wait((ack, waiter.future), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
                     if waiter.future.done() or acknowledgement_time() is not None:
@@ -1237,7 +1244,7 @@ class KocomGateway:
             report_at = waiter.received_at
             ack_at = acknowledgement_time()
             if ack_at is not None and (report_at is None or ack_at < report_at):
-                deadline = started_at + REPORT_WAIT_SEC
+                deadline = started_at + self.report_wait
                 if not waiter.future.done() and loop.time() < deadline:
                     await asyncio.wait((waiter.future,), timeout=deadline - loop.time())
                 report_at = waiter.received_at
@@ -1268,10 +1275,13 @@ class KocomGateway:
             if waiter is not None and (report_at := waiter.received_at) is not None and not item.future.done():
                 ack_at = acknowledgement_time()
                 item.future.set_result(
-                    ack_at is None or report_at <= ack_at or report_at <= started_at + REPORT_WAIT_SEC
+                    ack_at is None or report_at <= ack_at or report_at <= started_at + self.report_wait
                 )
             raise
         finally:
+            if transmission is not None:
+                # A completed exchange no longer claims matching acknowledgements.
+                transmission.command_ack = None
             if waiter is not None and waiter in self._pendings:
                 self._pendings.remove(waiter)
 
@@ -1362,7 +1372,7 @@ class KocomGateway:
                     for attempt in range(1, SEND_RETRY_MAX + 1):
                         if not self._is_current_action(item):
                             break
-                        LOGGER.debug("명령 '%s' 송신 전 유휴 상태를 최대 4.0초 기다립니다", item.action)
+                        LOGGER.debug("명령 '%s' 송신 전 유휴 상태를 최대 %.1f초 기다립니다", item.action, self._write_budget())
                         if not await self._async_wait_to_write(
                             lambda item=item: self._is_current_action(item),
                             request_label="제어 명령",

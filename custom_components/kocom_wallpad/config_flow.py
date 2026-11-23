@@ -7,8 +7,23 @@ from typing import Any, cast
 import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+)
 
-from .const import CONF_CUTOFF_RELEASE_AFTER_LIGHT, DEFAULT_TCP_PORT, DOMAIN
+from .const import (
+    ACK_WAIT_RANGE,
+    CONF_ACK_WAIT,
+    CONF_CUTOFF_RELEASE_AFTER_LIGHT,
+    CONF_REPORT_WAIT,
+    DEFAULT_TCP_PORT,
+    DOMAIN,
+    REPORT_WAIT_RANGE,
+    thermostat_wait_value,
+    thermostat_waits,
+)
 
 
 class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -68,30 +83,59 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Change only the optional supplemental send for this entry."""
+        """Change the communication settings for this entry."""
         entry = self._get_reconfigure_entry()
         stored = entry.data.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT)
-        current = stored is True
+        ack_wait, report_wait, malformed = thermostat_waits(entry.data)
+        if CONF_CUTOFF_RELEASE_AFTER_LIGHT in entry.data and type(stored) is not bool:
+            malformed.add(CONF_CUTOFF_RELEASE_AFTER_LIGHT)
+        current = {
+            CONF_CUTOFF_RELEASE_AFTER_LIGHT: stored is True,
+            CONF_ACK_WAIT: ack_wait,
+            CONF_REPORT_WAIT: report_wait,
+        }
+        values = {**current, **(user_input or {})}
         errors: dict[str, str] = {}
         if user_input is not None:
-            value = user_input.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT, current)
-            if type(value) is not bool:
+            cutoff_release = values[CONF_CUTOFF_RELEASE_AFTER_LIGHT]
+            ack = thermostat_wait_value(values[CONF_ACK_WAIT], ACK_WAIT_RANGE)
+            report = thermostat_wait_value(values[CONF_REPORT_WAIT], REPORT_WAIT_RANGE)
+            if type(cutoff_release) is not bool:
                 errors[CONF_CUTOFF_RELEASE_AFTER_LIGHT] = "invalid_cutoff_release"
-            else:
-                # Native equality treats numeric 0/1 as booleans. Remove only
-                # that malformed equivalent so the native merge stores a bool.
-                if type(stored) is not bool and stored == value:
+            if ack is None:
+                errors[CONF_ACK_WAIT] = "invalid_ack_wait"
+            if report is None:
+                errors[CONF_REPORT_WAIT] = "invalid_report_wait"
+            elif ack is not None and report < ack:
+                errors[CONF_REPORT_WAIT] = "report_wait_shorter_than_ack_wait"
+            if not errors:
+                updates = {
+                    CONF_CUTOFF_RELEASE_AFTER_LIGHT: cutoff_release,
+                    CONF_ACK_WAIT: ack,
+                    CONF_REPORT_WAIT: report,
+                }
+                if not malformed and updates == current:
+                    return self.async_abort(reason="reconfigure_successful")
+                # Native equality treats numeric 0/1 as booleans. Remove
+                # malformed equivalents if the native merge would skip the write.
+                if malformed and all(entry.data.get(key) == value for key, value in updates.items()):
                     self.hass.config_entries.async_update_entry(
                         entry,
-                        data={key: item for key, item in entry.data.items()
-                              if key != CONF_CUTOFF_RELEASE_AFTER_LIGHT},
+                        data={key: value for key, value in entry.data.items() if key not in malformed},
                     )
                 return self.async_update_reload_and_abort(
                     entry,
-                    data_updates={CONF_CUTOFF_RELEASE_AFTER_LIGHT: value},
+                    data_updates=updates,
                     reload_even_if_entry_is_unchanged=False,
                 )
         schema = cast(Any, vol.Schema({
-            vol.Required(CONF_CUTOFF_RELEASE_AFTER_LIGHT, default=current): bool,
+            vol.Optional(CONF_CUTOFF_RELEASE_AFTER_LIGHT): bool,
+            vol.Optional(CONF_ACK_WAIT): NumberSelector(NumberSelectorConfig(
+                mode=NumberSelectorMode.BOX, step=0.1, unit_of_measurement="s",
+            )),
+            vol.Optional(CONF_REPORT_WAIT): NumberSelector(NumberSelectorConfig(
+                mode=NumberSelectorMode.BOX, step=0.5, unit_of_measurement="s",
+            )),
         }))
+        schema = self.add_suggested_values_to_schema(schema, values)
         return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=errors)

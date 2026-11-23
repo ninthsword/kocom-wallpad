@@ -379,7 +379,7 @@ async def test_commanded_report_within_report_wait_is_labelled_integration(
     hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
 ) -> None:
     user_context = Context(user_id=hass_admin_user.id)
-    event = await _labelled_report(hass, wallpad, clock, user_context, delay=2.5, report=_report(21))
+    event = await _labelled_report(hass, wallpad, clock, user_context, delay=4.5, report=_report(21))
     assert event.data["source"] == "integration"
     assert event.context.id == user_context.id
     assert event.context.user_id == hass_admin_user.id
@@ -406,7 +406,7 @@ async def test_commanded_report_after_report_wait_keeps_the_base_label(
     hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
 ) -> None:
     user_context = Context(user_id=hass_admin_user.id)
-    event = await _labelled_report(hass, wallpad, clock, user_context, delay=3.5, report=_report(21))
+    event = await _labelled_report(hass, wallpad, clock, user_context, delay=5.5, report=_report(21))
     assert event.data["source"] == "device"
     assert event.context.id != user_context.id
     assert event.context.user_id is None

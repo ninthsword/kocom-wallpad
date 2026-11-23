@@ -26,15 +26,31 @@ def _run_real_ha_tests():
     # may have already installed the protocol tests' narrow module shims.
     import asyncio
     import json
+    from tempfile import TemporaryDirectory
     from types import MappingProxyType, SimpleNamespace
     from unittest.mock import AsyncMock, create_autospec, patch
 
-    from homeassistant.config_entries import ConfigEntries, ConfigEntry
+    from homeassistant import loader
+    from homeassistant.config_entries import (
+        ConfigEntries,
+        ConfigEntry,
+        ConfigFlowContext,
+    )
     from homeassistant.core import HomeAssistant
     from homeassistant.data_entry_flow import AbortFlow, FlowResultType
+    from homeassistant.helpers import frame
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    from custom_components import kocom_wallpad
     from custom_components.kocom_wallpad.config_flow import KocomConfigFlow
+    from custom_components.kocom_wallpad.const import (
+        CONF_ACK_WAIT,
+        CONF_CUTOFF_RELEASE_AFTER_LIGHT,
+        CONF_REPORT_WAIT,
+        DOMAIN,
+    )
+    from custom_components.kocom_wallpad.gateway import KocomGateway
 
     class RealConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         async def asyncSetUp(self):
@@ -154,24 +170,38 @@ def _run_real_ha_tests():
                 self.assertEqual({key: "invalid_cutoff_release"}, result.get("errors"))
 
         async def test_field_errors_are_translated(self):
-            root = Path(__file__).resolve().parents[1]
             for language in ("en", "ko"):
                 translation = json.loads((root / "custom_components" / "kocom_wallpad"
-                                          / "translations" / f"{language}.json").read_text())
-                for key in ("invalid_host", "invalid_port", "invalid_cutoff_release"):
-                    self.assertTrue(translation["config"]["error"][key])
+                                          / "translations" / f"{language}.json").read_text(encoding="utf-8"))
+                config = translation["config"]
+                for key in (
+                    "invalid_host", "invalid_port", "invalid_cutoff_release",
+                    "invalid_ack_wait", "invalid_report_wait", "report_wait_shorter_than_ack_wait",
+                ):
+                    self.assertTrue(config["error"][key])
+                reconfigure = config["step"]["reconfigure"]
+                self.assertEqual("단말기 확인 응답 대기", reconfigure["data"][CONF_ACK_WAIT])
+                self.assertEqual("단말기 상태 보고 대기", reconfigure["data"][CONF_REPORT_WAIT])
+                self.assertIn("기본값은 1초", reconfigure["data_description"][CONF_ACK_WAIT])
+                self.assertIn("기본값은 5초", reconfigure["data_description"][CONF_REPORT_WAIT])
+                self.assertEqual("통신 설정을 저장했습니다.", config["abort"]["reconfigure_successful"])
 
     class NativeReconfigureTests(unittest.IsolatedAsyncioTestCase):
         async def asyncSetUp(self):
-            self.hass = HomeAssistant("/tmp/kocom-flow-test")
+            config_dir = Path(self.enterContext(TemporaryDirectory()))
+            (config_dir / "custom_components").symlink_to(root / "custom_components", target_is_directory=True)
+            self.hass = HomeAssistant(str(config_dir))
+            self.hass.config.skip_pip = True
+            loader.async_setup(self.hass)
+            frame.async_setup(self.hass)
             self.manager = ConfigEntries(self.hass, {})
             self.hass.config_entries = self.manager
-            self.key = "cutoff_release_after_light"
+            self.key = CONF_CUTOFF_RELEASE_AFTER_LIGHT
             self.reload_patch = patch.object(self.manager, "async_schedule_reload")
             self.reload = self.reload_patch.start()
             self.addCleanup(self.reload_patch.stop)
             self.entry = ConfigEntry(
-                version=1, minor_version=1, domain="kocom_wallpad", source="user",
+                version=1, minor_version=1, domain=DOMAIN, source="user",
                 title="Original title", unique_id="WallPad.Example ",
                 data={"host": "WallPad.Example ", "port": 8899, "other": "retained"},
                 options={"existing": "option"}, discovery_keys=MappingProxyType({}),
@@ -194,7 +224,32 @@ def _run_real_ha_tests():
             self.assertEqual("retained", self.entry.data["other"])
             self.assertEqual({"existing": "option"}, self.entry.options)
 
-        async def test_native_update_persists_only_option_and_reloads_only_changes(self):
+        async def open_reconfigure(self):
+            context = ConfigFlowContext(source="reconfigure", entry_id=self.entry.entry_id)
+            return await self.hass.config_entries.flow.async_init(DOMAIN, context=context)
+
+        async def submit(self, form, data):
+            return await self.hass.config_entries.flow.async_configure(form["flow_id"], data)
+
+        def assert_form(self, form, cutoff, ack, report):
+            self.assertEqual(FlowResultType.FORM, form.get("type"))
+            schema = form.get("data_schema")
+            assert schema is not None
+            self.assertEqual([self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT], list(map(str, schema.schema)))
+            self.assertEqual(
+                {self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report},
+                {str(key): key.description["suggested_value"] for key in schema.schema},
+            )
+            self.assertEqual({}, schema({}))
+            for key, step in ((CONF_ACK_WAIT, 0.1), (CONF_REPORT_WAIT, 0.5)):
+                selector = schema.schema[key]
+                self.assertEqual(("box", step, "s"), tuple(
+                    selector.config[name] for name in ("mode", "step", "unit_of_measurement")
+                ))
+                self.assertIsNone(selector.config.get("min"))
+                self.assertIsNone(selector.config.get("max"))
+
+        async def test_native_update_persists_settings_and_reloads_only_changes(self):
             for value in (True, True, False, False):
                 before = self.entry.data.get(self.key)
                 self.reload.reset_mock()
@@ -202,6 +257,8 @@ def _run_real_ha_tests():
                 self.assertEqual(FlowResultType.ABORT, result.get("type"))
                 self.assertEqual("reconfigure_successful", result.get("reason"))
                 self.assertIs(value, self.entry.data[self.key])
+                self.assertEqual(1.0, self.entry.data[CONF_ACK_WAIT])
+                self.assertEqual(5.0, self.entry.data[CONF_REPORT_WAIT])
                 self.assertIs(self.entry, self.manager.async_get_entry(self.entry.entry_id))
                 self.assert_identity()
                 if before is value:
@@ -227,9 +284,7 @@ def _run_real_ha_tests():
                 self.reload.reset_mock()
                 original = dict(self.entry.data)
                 form = await self.flow.async_step_reconfigure()
-                schema = form.get("data_schema")
-                assert schema is not None
-                self.assertEqual({self.key: value}, schema({}))
+                self.assert_form(form, value, 1.0, 5.0)
                 self.assertEqual(original, self.entry.data)
                 self.reload.assert_not_called()
                 await self.flow.async_step_reconfigure({})
@@ -241,15 +296,114 @@ def _run_real_ha_tests():
             for value in (None, 1, "true"):
                 self.manager.async_update_entry(self.entry, data={**self.entry.data, self.key: value})
                 form = await self.flow.async_step_reconfigure()
-                schema = form.get("data_schema")
-                assert schema is not None
-                self.assertEqual({self.key: False}, schema({}))
+                self.assert_form(form, False, 1.0, 5.0)
                 original = dict(self.entry.data)
                 for invalid in (None, 0, 1, "true", "false"):
                     result = await self.flow.async_step_reconfigure({self.key: invalid})
                     self.assertEqual({self.key: "invalid_cutoff_release"}, result.get("errors"))
                     self.assertEqual(original, self.entry.data)
                     self.reload.assert_not_called()
+            self.assert_identity()
+
+        async def test_native_submission_repairs_malformed_stored_waits(self):
+            self.manager.async_update_entry(self.entry, data={
+                **self.entry.data, self.key: False, CONF_ACK_WAIT: True, CONF_REPORT_WAIT: 5.0,
+            })
+            form = await self.flow.async_step_reconfigure()
+            self.assert_form(form, False, 1.0, 5.0)
+            result = await self.flow.async_step_reconfigure({})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertIs(type(self.entry.data[CONF_ACK_WAIT]), float)
+            self.assertEqual(1.0, self.entry.data[CONF_ACK_WAIT])
+            self.assertEqual(5.0, self.entry.data[CONF_REPORT_WAIT])
+            self.reload.assert_called_once_with(self.entry.entry_id)
+            self.assert_identity()
+
+        async def test_managed_defaults_and_invalid_waits_do_not_write_or_reload(self):
+            original = dict(self.entry.data)
+            with patch.object(self.manager, "async_update_entry", wraps=self.manager.async_update_entry) as update:
+                form = await self.open_reconfigure()
+                self.assert_form(form, False, 1.0, 5.0)
+                for ack, report, key, error in (
+                    (0.4, 5.0, CONF_ACK_WAIT, "invalid_ack_wait"),
+                    (3.1, 5.0, CONF_ACK_WAIT, "invalid_ack_wait"),
+                    (1.0, 1.9, CONF_REPORT_WAIT, "invalid_report_wait"),
+                    (1.0, 10.5, CONF_REPORT_WAIT, "invalid_report_wait"),
+                    (3.0, 2.0, CONF_REPORT_WAIT, "report_wait_shorter_than_ack_wait"),
+                ):
+                    with self.subTest(ack=ack, report=report):
+                        form = await self.submit(form, {
+                            self.key: True, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report,
+                        })
+                        self.assert_form(form, True, ack, report)
+                        self.assertEqual({key: error}, form.get("errors"))
+                        self.assertEqual(original, self.entry.data)
+                result = await self.submit(form, {
+                    self.key: False, CONF_ACK_WAIT: 1.0, CONF_REPORT_WAIT: 5.0,
+                })
+                self.assertEqual(FlowResultType.ABORT, result.get("type"))
+                self.assertEqual("reconfigure_successful", result.get("reason"))
+                update.assert_not_called()
+            self.assertEqual(original, self.entry.data)
+            self.reload.assert_not_called()
+
+        async def test_omitted_values_in_a_second_managed_form_use_current_entry(self):
+            first = await self.open_reconfigure()
+            second = await self.open_reconfigure()
+            self.assert_form(second, False, 1.0, 5.0)
+            result = await self.submit(first, {self.key: True, CONF_ACK_WAIT: 3.0})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.reload.assert_called_once_with(self.entry.entry_id)
+            self.reload.reset_mock()
+            original = dict(self.entry.data)
+            second = await self.submit(second, {CONF_REPORT_WAIT: 2.0})
+            self.assert_form(second, True, 3.0, 2.0)
+            self.assertEqual({CONF_REPORT_WAIT: "report_wait_shorter_than_ack_wait"}, second.get("errors"))
+            self.assertEqual(original, self.entry.data)
+            self.reload.assert_not_called()
+
+            result = await self.submit(second, {self.key: False, CONF_ACK_WAIT: 2.0, CONF_REPORT_WAIT: 2.0})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertIs(False, self.entry.data[self.key])
+            self.assertEqual(2.0, self.entry.data[CONF_ACK_WAIT])
+            self.assertEqual(2.0, self.entry.data[CONF_REPORT_WAIT])
+            self.reload.assert_called_once_with(self.entry.entry_id)
+
+        async def test_managed_reconfigure_applies_waits_when_the_gateway_is_reloaded(self):
+            self.reload_patch.stop()
+            registry = SimpleNamespace(async_get_or_create=lambda **_kwargs: SimpleNamespace(id="parent"))
+            with (
+                patch.object(kocom_wallpad, "dr", SimpleNamespace(async_get=lambda _hass: registry)),
+                patch.object(KocomGateway, "async_get_entity_registry", new=AsyncMock()),
+                patch.object(KocomGateway, "async_start", new=AsyncMock()),
+                patch.object(KocomGateway, "async_stop", new=AsyncMock()),
+                patch.object(self.manager, "async_forward_entry_setups", new=AsyncMock()),
+                patch.object(self.manager, "async_unload_platforms", return_value=True) as unload,
+            ):
+                self.assertTrue(await self.manager.async_setup(self.entry.entry_id))
+                initial = self.hass.data[DOMAIN][self.entry.entry_id]
+                self.assertEqual((1.0, 5.0), (initial.ack_wait, initial.report_wait))
+                form = await self.open_reconfigure()
+                result = await self.submit(form, {self.key: True, CONF_ACK_WAIT: 1.25, CONF_REPORT_WAIT: 6.25})
+                self.assertEqual("reconfigure_successful", result.get("reason"))
+                await self.hass.async_block_till_done()
+                self.assertIs(True, self.entry.data[self.key])
+                self.assertEqual(1.25, self.entry.data[CONF_ACK_WAIT])
+                self.assertEqual(6.25, self.entry.data[CONF_REPORT_WAIT])
+                reloaded = self.hass.data[DOMAIN][self.entry.entry_id]
+                self.assertIsNot(initial, reloaded)
+                self.assertEqual((1.25, 6.25), (reloaded.ack_wait, reloaded.report_wait))
+                form = await self.open_reconfigure()
+                self.assert_form(form, True, 1.25, 6.25)
+
+                unload.return_value = False
+                result = await self.submit(form, {CONF_ACK_WAIT: 2.0, CONF_REPORT_WAIT: 7.0})
+                self.assertEqual("reconfigure_successful", result.get("reason"))
+                await self.hass.async_block_till_done()
+                self.assertEqual(2.0, self.entry.data[CONF_ACK_WAIT])
+                self.assertEqual(7.0, self.entry.data[CONF_REPORT_WAIT])
+                self.assertIs(reloaded, self.hass.data[DOMAIN][self.entry.entry_id])
+                self.assertEqual((1.25, 6.25), (reloaded.ack_wait, reloaded.report_wait))
             self.assert_identity()
 
     suite = unittest.TestSuite([

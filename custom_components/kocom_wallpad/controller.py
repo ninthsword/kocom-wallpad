@@ -22,11 +22,12 @@ from homeassistant.const import Platform, UnitOfTemperature
 from .const import (
     CHANGE_SOURCE_WINDOW_SEC,
     CMD_CONFIRM_TIMEOUT,
+    DEFAULT_ACK_WAIT_SEC,
+    DEFAULT_REPORT_WAIT_SEC,
     LOGGER,
     PACKET_LEN,
     PACKET_PREFIX,
     PACKET_SUFFIX,
-    REPORT_WAIT_SEC,
     DeviceType,
     SubType,
 )
@@ -180,20 +181,21 @@ class KocomController:
 
     def _recent_attempts(self, room: int, now: float) -> deque[tuple[float, bytes]]:
         attempts = self._thermo_attempts[room]
-        while attempts and now - attempts[0][0] > CHANGE_SOURCE_WINDOW_SEC:
+        window = max(CHANGE_SOURCE_WINDOW_SEC, getattr(self.gateway, "ack_wait", DEFAULT_ACK_WAIT_SEC))
+        while attempts and now - attempts[0][0] > window:
             attempts.popleft()
         return attempts
 
     def _notify_thermostat_frame(
         self, kind: ThermostatFrameKind, frame: PacketFrame
-    ) -> tuple[float, bool] | None:
+    ) -> tuple[float, bool] | Literal[True] | None:
         if (notify := getattr(self.gateway, "on_thermostat_frame", None)) is not None:
             return notify(kind, frame)
         return None
 
     def _note_thermostat_ack(self, frame: PacketFrame) -> None:
-        self._notify_thermostat_frame("thermostat_ack", frame)
-        if frame.command == 0x00:
+        matched_command_ack = self._notify_thermostat_frame("thermostat_ack", frame) is True
+        if frame.command == 0x00 and not matched_command_ack:
             room = frame.dev_room
             now = time.monotonic()
             payload = frame.payload[:3]
@@ -205,7 +207,7 @@ class KocomController:
         self, frame: PacketFrame, previous: ThermostatSettings | None, settings: ThermostatSettings
     ) -> None:
         observation = self._notify_thermostat_frame("report", frame)
-        if observation is None:
+        if not isinstance(observation, tuple):
             return
         now, new_pending = observation
         room = frame.dev_room
@@ -331,7 +333,8 @@ class KocomController:
             source = "device"
         if (transmission := self._thermo_transmissions.get(room)) is not None:
             sent_at, packet, sent_context = transmission
-            if CHANGE_SOURCE_WINDOW_SEC < now - sent_at <= REPORT_WAIT_SEC:
+            report_wait = getattr(self.gateway, "report_wait", DEFAULT_REPORT_WAIT_SEC)
+            if CHANGE_SOURCE_WINDOW_SEC < now - sent_at <= report_wait:
                 mode, preset, target = self._decode_thermostat_settings(packet[10:13])
                 if settings[:2] == (mode, preset) and (preset == PRESET_AWAY or settings[2] == target):
                     source = "integration"
