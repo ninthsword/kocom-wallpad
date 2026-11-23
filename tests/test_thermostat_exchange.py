@@ -59,8 +59,8 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         if packet[5] == 0x0E and packet[9] == 0:
             self.gateway.on_device_state(DeviceState(_LIGHT, Platform.LIGHT, {}, True))
 
-    def _query_ack(self, room: int) -> bytes:
-        return _frame(room, code=0xDC, command=0x3A)
+    def _query_ack(self, room: int, code: int = 0xDC) -> bytes:
+        return _frame(room, code=code, command=0x3A)
 
     def _wallpad_ack(self, room: int, target: int = 25, *, away: bool = False) -> bytes:
         return _frame(room, target, code=0xDC, from_wallpad=True, away=away)
@@ -137,7 +137,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         self._assert_result(light)
         self.assertEqual([0x36, 0x0E], [packet[5] for packet in self.connection.sent])
 
-    async def test_answer_hold_expires_from_first_ack_without_a_report(self) -> None:
+    async def test_answer_hold_expires_from_query_write_without_a_report(self) -> None:
         await self._activate()
         query = self._query(0)
         await self._advance()
@@ -148,13 +148,13 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         await self._advance()
         await self._advance(0.3)
         self._feed(self._query_ack(0))
-        await self._advance(0.29)
+        await self._advance(2.54)
         self.assertFalse(light.done())
         await self._advance(0.02)
         self._assert_result(light)
 
     async def test_only_an_owned_query_ack_can_start_a_hold(self) -> None:
-        cases = ("before activation", "wrong command", "wrong room", "expired", "already reported")
+        cases = ("before activation", "wrong command", "wrong room", "wrong nibble", "expired", "already reported")
         for room, case in enumerate(cases):
             with self.subTest(case=case):
                 if room > 0:
@@ -166,8 +166,10 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                     self._feed(_frame(room, code=0xDC))
                 elif case == "wrong room":
                     self._feed(self._query_ack(9))
+                elif case == "wrong nibble":
+                    self._feed(self._query_ack(room, 0xDD))
                 elif case == "expired":
-                    await self._advance(0.61)
+                    await self._advance(1.01)
                     self._feed(self._query_ack(room))
                 elif case == "already reported":
                     self._feed(_frame(room), self._wallpad_ack(room), self._query_ack(room))
@@ -175,11 +177,19 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                     self._feed(self._query_ack(room))
                 light = self._light()
                 await self._advance()
+                if case == "before activation":
+                    await self._advance(1.01)
+                    self.assertFalse(light.done())
+                    self._feed(_frame(room))
+                    await self._advance(0.02)
+                elif case.startswith("wrong"):
+                    self.assertFalse(light.done())
+                    await self._advance(1.01)
                 self._assert_result(light)
 
-    async def test_command_admission_can_expire_during_either_hold(self) -> None:
-        for room, reason in enumerate(("단말기 보고 대기", "월패드 확인 대기")):
-            with self.subTest(reason=reason):
+    async def test_command_admission_outlasts_a_query_hold_but_can_expire_waiting_for_wallpad(self) -> None:
+        for room, wallpad_holds in enumerate((False, True)):
+            with self.subTest(wallpad_holds=wallpad_holds):
                 await self._activate()
                 query = self._query(room)
                 await self._advance()
@@ -187,19 +197,25 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                 self.connection.idle = False
                 light = self._light()
                 await self._advance()
-                await self._advance(0.15 if room else 0.5)
+                await self._advance(0.5)
                 self._feed(self._query_ack(room))
                 self.connection.idle = True
-                if room:
-                    await self._advance(0.3)
-                    self.assertFalse(light.done())
+                if wallpad_holds:
                     self._feed(_frame(room))
-                await self._advance(0.56 if room else 0.51)
-                self._assert_result(light, False)
-                self.assertIn(reason, self._messages(logging.DEBUG, "송신 대기 시간 초과")[-1])
-        self.assertEqual([0x36, 0x36], [packet[5] for packet in self.connection.sent])
+                    for _ in range(8):
+                        await self._advance(0.4)
+                        self._feed(_frame(room))
+                    await self._advance(0.31)
+                    self._assert_result(light, False)
+                    self.assertIn("월패드 확인 대기", self._messages(logging.DEBUG, "송신 대기 시간 초과")[-1])
+                else:
+                    await self._advance(2.49)
+                    self.assertFalse(light.done())
+                    await self._advance(0.02)
+                    self._assert_result(light)
+        self.assertEqual([0x36, 0x0E, 0x36], [packet[5] for packet in self.connection.sent])
 
-    async def test_late_report_settles_a_due_ignored_query_before_the_timer_runs(self) -> None:
+    async def test_late_report_before_report_deadline_does_not_count_as_ignored(self) -> None:
         await self._activate()
         self.now = 102.0
         query = self._query(0)
@@ -208,11 +224,11 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         await self._advance(0.15)
         self._feed(self._query_ack(0))
         self.assertEqual(0, self.stats.ignored_queries)
-        self.now = 103.36
+        self.now = 103.178
         self._feed(_frame(0), self._wallpad_ack(0))
-        self.assertEqual((1, 1), (self.stats.ignored_queries, self.stats.late_query_reports))
+        self.assertEqual((0, 1), (self.stats.ignored_queries, self.stats.late_query_reports))
         self.assertEqual(
-            ["난방 0번 방 조회 무시 (누적 1회)", "난방 0번 방 조회 응답 지연 (1360 ms)"],
+            ["난방 0번 방 조회 응답 지연 (1178 ms)"],
             self._messages(logging.DEBUG, "난방 0번 방 조회"),
         )
         await self._advance(1.0)
@@ -241,7 +257,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                     await self._advance(0.14)
                     self._assert_result(query, not fails)
                 await self._advance(1.01)
-        self.assertEqual((1, 1), (self.stats.ignored_queries, self.stats.late_query_reports))
+        self.assertEqual((0, 1), (self.stats.ignored_queries, self.stats.late_query_reports))
         self.assertEqual(["난방 1번 방 조회 응답 지연 (1360 ms)"], self._messages(logging.DEBUG, "조회 응답 지연"))
 
     async def test_late_query_attribution_ends_on_competing_traffic_or_expiry(self) -> None:
@@ -259,9 +275,10 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                 self._assert_result(query)
                 self._feed(self._query_ack(room))
                 await self._advance(1.01)
-                self.assertEqual(room + 1, self.stats.ignored_queries)
+                self.assertEqual(0, self.stats.ignored_queries)
                 if competing is None:
-                    await self._advance(0.99)
+                    await self._advance(2.0)
+                    self.assertEqual(1, self.stats.ignored_queries)
                 else:
                     self._feed(competing)
                     await self._advance(0.35)
@@ -270,23 +287,221 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                 await self._advance(1.01)
         self.assertEqual([], self._messages(logging.DEBUG, "조회 응답 지연"))
 
-    async def test_bootstrap_retry_replaces_the_previous_late_window(self) -> None:
+    async def test_bootstrap_acknowledged_room_waits_for_a_periodic_query(self) -> None:
         await self._activate()
         bootstrap = asyncio.create_task(self.gateway._async_bootstrap_queries(
             [_room(0)], self.gateway._connection_generation
         ))
         await self._advance()
         self._feed(self._query_ack(0))
-        await self._advance(1.01)
+        await self._advance(3.01)
         self.assertEqual(1, self.stats.ignored_queries)
         await self._advance(0.16)
-        self.assertEqual([0x3A, 0x3A], [packet[9] for packet in self.connection.sent])
+        await self._advance(0.16)
+        await self._advance(gateway.BOOTSTRAP_REQUERY_INTERVAL - 0.01)
+        self.assertFalse(bootstrap.done())
+        self.assertEqual([(0xBC, 0x3A)], [(packet[3], packet[9]) for packet in self.connection.sent])
+        await self._advance(0.02)
+        self.assertEqual([(0xBC, 0x3A)] * 2, [(packet[3], packet[9]) for packet in self.connection.sent])
         await self._advance(0.19)
         self._feed(_frame(0), self._wallpad_ack(0))
         await self._advance()
         self.assertTrue(bootstrap.done())
         await bootstrap
         self.assertEqual((1, 0), (self.stats.ignored_queries, self.stats.late_query_reports))
+
+    async def test_answered_command_waits_for_a_slow_report_with_decoded_settings_and_context(self) -> None:
+        self._feed(_frame(0), self._wallpad_ack(0))
+        context = object()
+        command = asyncio.create_task(self.gateway.async_send_action(
+            _room(0), "set_temperature", context=context, target_temp=31
+        ))
+        await self._advance()
+        await self._advance(0.123)
+        self._feed(_frame(0, 31, code=0xDC))
+        await self._advance(0.5)
+        self._feed(self.connection.sent[0])
+        await self._advance(1.408)
+        self.assertFalse(command.done())
+        self.assertEqual(1, len(self.connection.sent))
+        self._feed(_frame(0, 31, mode=0x10), _frame(0, 31, code=0xDC, from_wallpad=True, mode=0x10))
+        await self._advance()
+        self._assert_result(command)
+        state = self.gateway.registry.get(_room(0))
+        assert state is not None
+        self.assertEqual("integration", state._change_label["source"])
+        self.assertIs(context, state._change_label["context"])
+        self.assertEqual(1, self.stats.late_command_reports)
+        self.assertEqual(
+            ["난방 0번 방 명령 응답 지연 (2031 ms)"], self._messages(logging.DEBUG, "명령 응답 지연")
+        )
+
+    async def test_acknowledged_commands_without_reports_queue_one_read_for_a_confirmed_room(self) -> None:
+        self._feed(_frame(0))
+        first, second = self._command(0, 31), self._command(0, 30)
+        await self._advance()
+        self._feed(_frame(0, 31, code=0xDC))
+        await self._advance(2.99)
+        self.assertFalse(first.done())
+        await self._advance(0.02)
+        self._assert_result(first, False)
+        self.assertEqual(1, self.gateway._tx_queue.qsize())
+        self._feed(_frame(0, 30, code=0xDC))
+        await self._advance(3.01)
+        self._assert_result(second, False)
+        self.assertTrue(self.gateway.is_device_state_confirmed(_room(0)))
+        self.assertEqual([(0xBC, 0, 0), (0xBC, 0, 0), (0xBC, 0, 0x3A)], [
+            (packet[3], packet[6], packet[9]) for packet in self.connection.sent
+        ])
+        self.assertEqual(2, self.stats.missing_command_reports)
+        self.assertEqual(2, len(self._messages(logging.WARNING, "명령 보고 없음")))
+
+    async def test_unanswered_command_increments_sequence_and_rejects_wrong_or_late_acks(self) -> None:
+        command = self._command(0)
+        await self._advance()
+        self._feed(_frame(0, 31, code=0xDD), _frame(0, 29, code=0xDC))
+        for attempt in (1, 2):
+            await self._advance(0.99)
+            self.assertEqual(attempt, len(self.connection.sent))
+            await self._advance(0.02)
+            self.assertEqual(attempt, len(self.connection.sent))
+            await self._advance(gateway.SEND_RETRY_GAP + 0.01)
+        self.now += 1.05
+        self._feed(_frame(0, 31, code=0xDE))
+        await self._advance()
+        self._assert_result(command, False)
+        self.assertEqual(0, self.stats.missing_command_reports)
+        self.assertEqual(1, len(self._messages(logging.ERROR, "3회 시도 후 실패")))
+        self.assertEqual([0xBC, 0xBD, 0xBE], [packet[3] for packet in self.connection.sent])
+        for packet in self.connection.sent:
+            self.assertEqual(self.connection.sent[0][4:18], packet[4:18])
+            self.assertEqual(sum(packet[2:18]) % 256, packet[18])
+
+    def _assert_sequenced(self, sequences: list[int]) -> None:
+        self.assertEqual(sequences, [packet[3] for packet in self.connection.sent])
+        for packet in self.connection.sent:
+            self.assertEqual(sum(packet[2:18]) % 256, packet[18])
+
+    async def test_unconfirmed_light_command_increments_sequence_on_identical_bodies(self) -> None:
+        def reply(packet: bytes) -> None:
+            if len(self.connection.sent) == 3:
+                self._confirm_light(packet)
+
+        self.connection.on_send = reply
+        light = self._light()
+        await self._advance()
+        for _ in range(2):
+            await self._advance(1.01)
+            await self._advance(gateway.SEND_RETRY_GAP + 0.01)
+        self._assert_result(light)
+        self._assert_sequenced([0xBC, 0xBD, 0xBE])
+        for packet in self.connection.sent:
+            self.assertEqual(self.connection.sent[0][:3], packet[:3])
+            self.assertEqual(self.connection.sent[0][4:18], packet[4:18])
+            self.assertEqual(self.connection.sent[0][19:], packet[19:])
+
+    async def test_regenerated_body_restarts_the_sequence(self) -> None:
+        original = self.gateway.controller.generate_command
+        calls: list[bytes] = []
+
+        def generate(key, action, **kwargs):
+            packet, predicate, timeout = original(key, action, **kwargs)
+            calls.append(packet)
+            if len(calls) > 1:
+                changed = bytearray(packet)
+                changed[17] ^= 0x01
+                packet = bytes(changed)
+            return packet, predicate, timeout
+
+        def reply(packet: bytes) -> None:
+            if len(self.connection.sent) == 3:
+                self._confirm_light(packet)
+
+        self.connection.on_send = reply
+        with patch.object(self.gateway.controller, "generate_command", generate):
+            light = self._light()
+            await self._advance()
+            for _ in range(2):
+                await self._advance(1.01)
+                await self._advance(gateway.SEND_RETRY_GAP + 0.01)
+        self._assert_result(light)
+        self._assert_sequenced([0xBC, 0xBC, 0xBD])
+        first, second, third = self.connection.sent
+        self.assertNotEqual(first[4:18], second[4:18])
+        self.assertEqual(second[4:18], third[4:18])
+
+    async def test_failed_thermostat_write_is_retried_with_the_next_sequence_after_the_gap(self) -> None:
+        self._feed(_frame(0), self._wallpad_ack(0))
+
+        async def send(packet: bytes) -> int:
+            self.connection.sent.append(packet)
+            if len(self.connection.sent) == 1:
+                raise OSError("simulated write failure")
+            self._feed(
+                _frame(0, 31, code=0xD0 | packet[3] & 0x0F), _frame(0, 31), self._wallpad_ack(0, 31)
+            )
+            return len(packet)
+
+        with patch.object(self.connection, "send", send):
+            command = self._command(0)
+            await self._advance()
+            self.assertEqual(1, len(self.connection.sent))
+            self.assertNotIn(0, self.gateway._thermostat_writes)
+            await self._advance(gateway.SEND_RETRY_GAP + 0.01)
+            self._assert_result(command)
+        self._assert_sequenced([0xBC, 0xBD])
+        self.assertEqual(self.connection.sent[0][4:18], self.connection.sent[1][4:18])
+
+    async def test_echo_of_a_retransmission_keeps_the_command_watch(self) -> None:
+        self._feed(_frame(0), self._wallpad_ack(0))
+        self.connection.on_send = None
+        command = self._command(0)
+        await self._advance()
+        await self._advance(1.01)
+        await self._advance(gateway.SEND_RETRY_GAP + 0.01)
+        self._assert_sequenced([0xBC, 0xBD])
+        self._feed(self.connection.sent[1])
+        self.assertIn(0, self.gateway._command_watches)
+        await self._advance(0.13)
+        self._feed(_frame(0, 31, code=0xDD))
+        await self._advance(0.25)
+        self._feed(_frame(0, 31))
+        await self._advance(0.15)
+        self._feed(self._wallpad_ack(0, 31))
+        self._assert_result(command)
+        self.assertIn(0, self.gateway._command_watches)
+
+        await self._advance(2.54)
+        self._feed(_frame(0), self._wallpad_ack(0), _frame(0))
+        self.assertEqual(1, self.stats.command_reverts)
+        self.assertEqual(1, len(self._messages(logging.WARNING, "명령 후 되돌림")))
+
+    async def test_connection_change_or_stop_during_report_wait_ends_without_a_missing_report(self) -> None:
+        for reconnect in (True, False):
+            with self.subTest(reconnect=reconnect):
+                self._feed(_frame(0))
+                command = self._command(0)
+                await self._advance()
+                self._feed(_frame(0, 31, code=0xDC))
+                await self._advance(1.5)
+                self.assertFalse(command.done())
+                if reconnect:
+                    self.connection.connected = False
+                    self.gateway._sync_connection_availability()
+                    await self._advance()
+                    self.connection.connected = True
+                    self.gateway._sync_connection_availability()
+                    await self.gateway._cancel_bootstrap_queries()
+                else:
+                    await self.gateway.async_stop()
+                await self._advance()
+                self._assert_result(command, False)
+                self.assertEqual([], [
+                    item for item in self.gateway._tx_queue._queue  # type: ignore[attr-defined]
+                    if item.query_intent == "after_command"
+                ])
+        self.assertEqual(0, self.stats.missing_command_reports)
+        self.assertEqual([], self._messages(logging.WARNING, "명령 보고 없음"))
 
     async def test_fully_acknowledged_command_logs_one_first_attempt_revert(self) -> None:
         self._feed(_frame(0), self._wallpad_ack(0))
@@ -361,10 +576,9 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                     drain.set()
                     await self._advance()
                     if fails:
-                        command.cancel()
-                        with self.assertRaises(asyncio.CancelledError):
-                            await command
-                        await self._advance(0.16)
+                        self._assert_result(command, False)
+                        self.assertNotIn(room, self.gateway._command_watches)
+                        self.assertEqual([], self.gateway._pendings)
                     else:
                         self._assert_result(command)
         self.assertEqual(1, self.stats.command_reverts)
@@ -440,16 +654,10 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
             query = self._query(room)
             await self._advance()
             self._assert_result(query)
-            self._feed(self._query_ack(room))
-            await self._advance(1.01)
-            first, second = self._query(room + 1), self._query(room + 2)
-            await self._advance()
-            self._assert_result(first)
-            self._assert_result(second)
-            self._feed(self._query_ack(room + 2))
-            self.assertTrue(self.gateway._query_observations[room].ignored)
-            self.assertIn(room + 1, self.gateway._query_ownership)
-            self.assertIn(room + 2, self.gateway._answer_holds)
+            if reconnect:
+                self._feed(self._query_ack(room))
+            self.assertIn(room, self.gateway._query_observations)
+            self.assertEqual("report" if reconnect else "answer", self.gateway._thermostat_writes[room].hold)
             self.assertIn(0, self.gateway._command_watches)
             if reconnect:
                 self.connection.connected = False
@@ -461,7 +669,6 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
             else:
                 await self.gateway.async_stop()
             self.assertEqual({}, self.gateway._query_observations)
-            self.assertEqual({}, self.gateway._query_ownership)
-            self.assertEqual({}, self.gateway._answer_holds)
+            self.assertEqual({}, self.gateway._thermostat_writes)
             self.assertEqual({}, self.gateway._command_watches)
         self.assertEqual((1, 1), (self.stats.late_query_reports, self.stats.command_reverts))

@@ -1101,7 +1101,8 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         # re-asks unanswered rooms; patched delays keep these tests fast and
         # the hour-long re-ask interval keeps them to the first round.
         for name, value in (
-            ("CMD_CONFIRM_TIMEOUT", 0.001),
+            ("ACK_WAIT_SEC", 0.001),
+            ("REPORT_WAIT_SEC", 0.002),
             ("SEND_RETRY_GAP", 0.001),
             ("BOOTSTRAP_REQUERY_INTERVAL", 3600.0),
         ):
@@ -1524,7 +1525,13 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [bytes.fromhex("aa5530bc00360001003a00000000000000005d0d0d"),
              bytes.fromhex("aa5530bc00360101003a00000000000000005e0d0d"),
-             bytes.fromhex("aa5530bc00360201003a00000000000000005f0d0d")] * 3,
+             bytes.fromhex("aa5530bc00360201003a00000000000000005f0d0d"),
+             bytes.fromhex("aa5530bd00360001003a00000000000000005e0d0d"),
+             bytes.fromhex("aa5530bd00360101003a00000000000000005f0d0d"),
+             bytes.fromhex("aa5530bd00360201003a0000000000000000600d0d"),
+             bytes.fromhex("aa5530be00360001003a00000000000000005f0d0d"),
+             bytes.fromhex("aa5530be00360101003a0000000000000000600d0d"),
+             bytes.fromhex("aa5530be00360201003a0000000000000000610d0d")],
             self.connection.sent,
         )
 
@@ -1761,7 +1768,7 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_thermostat_command_is_not_held_by_bootstrap_answer_wait(self):
         silent, commanded = self._restore_thermostats(1, 2)
-        confirm_wait = 0.5
+        ack_wait, report_wait = 0.05, 0.5
         sent_at: list[float] = []
         loop = asyncio.get_running_loop()
 
@@ -1773,7 +1780,10 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         self.connection.on_send = on_send
         self.gateway._task_sender = asyncio.create_task(self.gateway._sender_loop())
 
-        with patch.object(gateway_module, "CMD_CONFIRM_TIMEOUT", confirm_wait):
+        with (
+            patch.object(gateway_module, "ACK_WAIT_SEC", ack_wait),
+            patch.object(gateway_module, "REPORT_WAIT_SEC", report_wait),
+        ):
             self.gateway._sync_connection_availability()
             await self._wait_for_sent(1)
             self.assertEqual((1, 0x3A), (self.connection.sent[0][6], self.connection.sent[0][9]))
@@ -1781,12 +1791,13 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
                 self.gateway.async_send_action(
                     commanded.key, "set_temperature", target_temp=23
                 ),
-                timeout=confirm_wait / 2,
+                timeout=report_wait / 2,
             ))
             # The room-1 answer wait is still running when the command went out.
             self.assertFalse(self.gateway._task_bootstrap_queries is None)
             self.assertEqual(2, len(self.connection.sent))
-            self.assertLess(sent_at[1] - sent_at[0], confirm_wait)
+            self.assertGreaterEqual(sent_at[1] - sent_at[0], ack_wait)
+            self.assertLess(sent_at[1] - sent_at[0], report_wait)
             self.assertNotEqual(0x3A, self.connection.sent[1][9])
 
             # Room 2 reported through the command answer, so it is never queried.
@@ -2833,9 +2844,9 @@ class CutoffReleaseTests(unittest.IsolatedAsyncioTestCase):
                     self.gateway._stopping = True
                 elif change == "cancel":
                     caller.cancel()
-                # Advance only the budget clock; avoid a real one-second busy loop.
-                clock_start = asyncio.get_running_loop().time() + 2.0
-                with patch.object(asyncio.get_running_loop(), "time", side_effect=itertools.count(clock_start, 2)):
+                # Advance the clock past the cutoff admission budget.
+                clock_start = asyncio.get_running_loop().time() + 5.0
+                with patch.object(asyncio.get_running_loop(), "time", return_value=clock_start):
                     resume.set()
                     if change == "cancel":
                         with self.assertRaises(asyncio.CancelledError):
@@ -3575,6 +3586,24 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.registry._states.clear()
         self.gateway.controller.feed(self.request)
         self.assertEqual({}, self.gateway.registry._states)
+
+    async def test_elevator_retry_filters_its_echo_and_accepts_a_retransmitted_ack(self):
+        self.start()
+        ack = bytearray(self.arrival)
+        ack[3], ack[9], ack[10] = 0xDD, 1, 0
+        ack[18] = sum(ack[2:18]) % 256
+
+        def reply(packet: bytes) -> None:
+            self.gateway.controller.feed(packet)
+            self.assertFalse(self.gateway.is_device_state_confirmed(self.key))
+            if packet[3] == 0xBD:
+                self.gateway.controller.feed(bytes(ack))
+
+        self.connection.on_send = reply
+        self.assertTrue(await self.gateway.async_send_action(self.key, "turn_on"))
+        self.assertEqual([0xBC, 0xBD], [packet[3] for packet in self.connection.sent])
+        self.assertEqual(self.request[4:18], self.connection.sent[1][4:18])
+        self.assertEqual(self.request[18] + 1, self.connection.sent[1][18])
 
     async def test_fresh_arrival_confirms_call_while_switch_remains_off(self):
         self.gateway.controller.feed(self.arrival)

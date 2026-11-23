@@ -1,18 +1,24 @@
 """Thermostat change sources through a real entry with a patched transport."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+import contextlib
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.components.climate.const import PRESET_AWAY, PRESET_NONE, HVACMode
 from homeassistant.const import Platform
 from homeassistant.core import Context, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.translation import async_get_translations
 from pytest_homeassistant_custom_component.common import MockConfigEntry, MockUser
 
+from custom_components.kocom_wallpad import controller as kocom_controller
 from custom_components.kocom_wallpad import logbook as kocom_logbook
 from custom_components.kocom_wallpad.const import (
     DOMAIN,
@@ -49,6 +55,7 @@ class Wallpad:
         self.gateway = gateway
         self.entity_id = entity_id
         self.connected: Any = None
+        self.replies: dict[bytes, bytes] = {}
         self.sent: list[bytes] = []
         self.events: list[Event] = []
         self.state_changes: list[Event] = []
@@ -86,7 +93,7 @@ async def wallpad(hass: HomeAssistant) -> AsyncIterator[Wallpad]:
         if data == QUERY_03:
             # A bootstrap query is answered with the unchanged report.
             current.feed(QUERY_ACK_03 + current.last_status + WALLPAD_ACK_20)
-        elif reply := replies.get(data):
+        elif reply := current.replies.get(data):
             current.feed(reply)
         return len(data)
 
@@ -108,6 +115,7 @@ async def wallpad(hass: HomeAssistant) -> AsyncIterator[Wallpad]:
         assert entity_id is not None
         current = Wallpad(hass, gateway, entity_id)
         current.connected = connected
+        current.replies = replies
         holder.append(current)
 
         @callback
@@ -283,3 +291,183 @@ async def test_connection_change_repeats_no_label(hass: HomeAssistant, wallpad: 
     assert after.attributes["physical_state_confirmed"] is True
     assert (after.attributes["change_source"], after.attributes["change_time"]) == attributes
     assert len(wallpad.events) == 1
+
+
+def _room_3(code: int, payload: bytes, *, to_wallpad: bool) -> bytes:
+    addresses = b"\x01\x00\x36\x03" if to_wallpad else b"\x36\x03\x01\x00"
+    body = bytes((0x30, code, 0x00)) + addresses + b"\x00" + payload
+    return b"\xaa\x55" + body + bytes((sum(body) % 256,)) + b"\x0d\x0d"
+
+
+def _report(target: int, *, away: bool = False) -> bytes:
+    """Return a room 3 status report and the wallpad's acknowledgement of it."""
+    payload = bytes((0x11, int(away), target, 0x00, 0x18, 0x00, 0x00, 0x00))
+    return _room_3(0xBC, payload, to_wallpad=True) + _room_3(0xDC, payload, to_wallpad=False)
+
+
+def _thermostat_ack(command: bytes) -> bytes:
+    """Return the thermostat's acknowledgement of a written command."""
+    return _room_3(0xD0 | command[3] & 0x0F, command[10:18], to_wallpad=True)
+
+
+class _Clock:
+    """Shift the controller's clock; the gateway keeps the real loop clock."""
+
+    def __init__(self) -> None:
+        self.shift = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.shift
+
+
+@pytest.fixture
+def clock() -> Iterator[_Clock]:
+    shifted = _Clock()
+    with patch.object(kocom_controller, "time", SimpleNamespace(monotonic=shifted.monotonic)):
+        yield shifted
+
+
+async def _sent(wallpad: Wallpad, count: int) -> bytes:
+    for _ in range(500):
+        if len(wallpad.sent) >= count:
+            return wallpad.sent[count - 1]
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"{count} frames were not written")
+
+
+def _call(
+    hass: HomeAssistant, wallpad: Wallpad, service: str, data: dict[str, Any], context: Context
+) -> asyncio.Task[None]:
+    async def call() -> None:
+        with contextlib.suppress(HomeAssistantError):
+            await hass.services.async_call(
+                "climate", service, {"entity_id": wallpad.entity_id, **data},
+                blocking=True, context=context,
+            )
+
+    return asyncio.create_task(call())
+
+
+async def _finish(hass: HomeAssistant, task: asyncio.Task[None], *, settles: bool) -> None:
+    if settles:
+        await asyncio.wait_for(task, timeout=2.0)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    await hass.async_block_till_done()
+
+
+async def _labelled_report(
+    hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, user_context: Context,
+    *, delay: float, report: bytes, between: bytes = b"", service: str = "set_temperature",
+    data: dict[str, Any] | None = None, settles: bool = True,
+) -> Event:
+    wallpad.replies = {}
+    events = len(wallpad.events)
+    task = _call(hass, wallpad, service, data or {"temperature": 21}, user_context)
+    command = await _sent(wallpad, len(wallpad.sent) + 1)
+    wallpad.feed(_thermostat_ack(command) + between)
+    clock.shift += delay
+    wallpad.feed(report)
+    await _finish(hass, task, settles=settles)
+    assert len(wallpad.events) == events + 1
+    return wallpad.events[-1]
+
+
+@pytest.mark.asyncio
+async def test_commanded_report_within_report_wait_is_labelled_integration(
+    hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
+) -> None:
+    user_context = Context(user_id=hass_admin_user.id)
+    event = await _labelled_report(hass, wallpad, clock, user_context, delay=2.5, report=_report(21))
+    assert event.data["source"] == "integration"
+    assert event.context.id == user_context.id
+    assert event.context.user_id == hass_admin_user.id
+    state = hass.states.get(wallpad.entity_id)
+    assert state is not None and state.attributes["change_source"] == "integration"
+    assert state.context.id == user_context.id
+
+
+@pytest.mark.asyncio
+async def test_report_with_other_settings_keeps_the_base_label(
+    hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
+) -> None:
+    user_context = Context(user_id=hass_admin_user.id)
+    event = await _labelled_report(
+        hass, wallpad, clock, user_context, delay=2.5, report=_report(22), settles=False
+    )
+    assert event.data["source"] == "device"
+    assert event.context.id != user_context.id
+    assert event.context.user_id is None
+
+
+@pytest.mark.asyncio
+async def test_commanded_report_after_report_wait_keeps_the_base_label(
+    hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
+) -> None:
+    user_context = Context(user_id=hass_admin_user.id)
+    event = await _labelled_report(hass, wallpad, clock, user_context, delay=3.5, report=_report(21))
+    assert event.data["source"] == "device"
+    assert event.context.id != user_context.id
+    assert event.context.user_id is None
+
+
+@pytest.mark.asyncio
+async def test_received_wallpad_command_in_between_keeps_the_base_label(
+    hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
+) -> None:
+    user_context = Context(user_id=hass_admin_user.id)
+    event = await _labelled_report(
+        hass, wallpad, clock, user_context, delay=2.5, report=_report(21), between=COMMAND_20
+    )
+    assert event.data["source"] == "device"
+    assert event.context.id != user_context.id
+
+
+@pytest.mark.asyncio
+async def test_own_command_echo_in_between_keeps_the_integration_label(
+    hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
+) -> None:
+    user_context = Context(user_id=hass_admin_user.id)
+    event = await _labelled_report(
+        hass, wallpad, clock, user_context, delay=2.5, report=_report(21), between=COMMAND_21
+    )
+    assert wallpad.sent[-1] == COMMAND_21
+    assert event.data["source"] == "integration"
+    assert event.context.id == user_context.id
+
+
+@pytest.mark.asyncio
+async def test_away_command_report_with_own_away_target_is_labelled_integration(
+    hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
+) -> None:
+    user_context = Context(user_id=hass_admin_user.id)
+    event = await _labelled_report(
+        hass, wallpad, clock, user_context, delay=2.5, report=_report(15, away=True),
+        service="set_preset_mode", data={"preset_mode": PRESET_AWAY},
+    )
+    assert wallpad.sent[-1][12] == 0
+    assert event.data["source"] == "integration"
+    assert event.context.id == user_context.id
+
+
+@pytest.mark.asyncio
+async def test_panel_away_exit_to_another_target_keeps_the_base_restore(
+    hass: HomeAssistant, wallpad: Wallpad, clock: _Clock, hass_admin_user: MockUser
+) -> None:
+    controller = wallpad.gateway.controller
+    wallpad.feed(_report(15, away=True))
+    await hass.async_block_till_done()
+    assert controller.home_target(3) == 20.0
+    user_context = Context(user_id=hass_admin_user.id)
+    with patch.object(wallpad.gateway, "queue_thermostat_restore") as queue_restore:
+        event = await _labelled_report(
+            hass, wallpad, clock, user_context, delay=2.5, report=_report(22), settles=False
+        )
+    assert wallpad.sent[-1][10:13] == bytes((0x11, 0x00, 21))
+    assert event.data["source"] == "device"
+    assert event.data["changes"]["target_temperature"] == {"old": 15.0, "new": 22.0}
+    queue_restore.assert_called_once_with(ROOM_3, 20.0, controller._restore_sequence)
+    assert controller.is_restore_pending(3, controller._restore_sequence)
+    assert controller._pending_restores[3][1] == (HVACMode.HEAT, PRESET_NONE, 22.0)
+    assert controller.home_target(3) == 20.0

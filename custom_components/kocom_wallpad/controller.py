@@ -26,6 +26,7 @@ from .const import (
     PACKET_LEN,
     PACKET_PREFIX,
     PACKET_SUFFIX,
+    REPORT_WAIT_SEC,
     DeviceType,
     SubType,
 )
@@ -125,6 +126,7 @@ class KocomController:
         # status query time.  It only labels changes; it never sets state.
         self._thermo_settings: dict[int, ThermostatSettings] = {}
         self._thermo_commands: dict[int, tuple[float, bool, object | None]] = {}
+        self._thermo_transmissions: dict[int, tuple[float, bytes, object | None]] = {}
         self._thermo_queries: dict[int, float] = {}
         self._thermo_attempts: defaultdict[int, deque[tuple[float, bytes]]] = defaultdict(deque)
         # A different setting or a command supersedes the room's current candidate.
@@ -160,8 +162,11 @@ class KocomController:
         if command == 0x00:
             if transmitted:
                 self._recent_attempts(room, now).append((now, frame.payload[:3]))
+                self._thermo_transmissions[room] = (now, frame.raw, context)
+            elif (previous := self._thermo_transmissions.get(room)) is not None and frame.raw != previous[1]:
+                del self._thermo_transmissions[room]
             self._note_command(room, now, transmitted, context)
-            if not transmitted and frame.raw[3] == 0xBC and not getattr(self.gateway, "_restore_mode", False):
+            if not transmitted and 0xBC <= frame.raw[3] <= 0xBF and not getattr(self.gateway, "_restore_mode", False):
                 self._notify_thermostat_frame("wallpad_command", frame)
         else:
             self._thermo_queries[room] = now
@@ -193,6 +198,7 @@ class KocomController:
             now = time.monotonic()
             payload = frame.payload[:3]
             if not any(attempt == payload for _, attempt in self._recent_attempts(room, now)):
+                self._thermo_transmissions.pop(room, None)
                 self._note_command(room, now, False, None)
 
     def _note_report_for_revert(
@@ -234,6 +240,7 @@ class KocomController:
         self._cutoff_release_echo = None
         self._thermo_settings.clear()
         self._thermo_commands.clear()
+        self._thermo_transmissions.clear()
         self._thermo_queries.clear()
         self._thermo_attempts.clear()
         self._revert_candidates.clear()
@@ -322,6 +329,13 @@ class KocomController:
             source = "unknown"
         else:
             source = "device"
+        if (transmission := self._thermo_transmissions.get(room)) is not None:
+            sent_at, packet, sent_context = transmission
+            if CHANGE_SOURCE_WINDOW_SEC < now - sent_at <= REPORT_WAIT_SEC:
+                mode, preset, target = self._decode_thermostat_settings(packet[10:13])
+                if settings[:2] == (mode, preset) and (preset == PRESET_AWAY or settings[2] == target):
+                    source = "integration"
+                    context = sent_context
         changes: dict[str, dict[str, Any]] = {}
         old_mode, old_preset, old_target = previous
         new_mode, new_preset, new_target = settings
@@ -472,6 +486,12 @@ class KocomController:
                 states.append(dev)
             return states
 
+    @staticmethod
+    def _decode_thermostat_settings(payload: bytes) -> ThermostatSettings:
+        mode = HVACMode.HEAT if payload[0] >> 4 == 0x01 else HVACMode.OFF
+        preset = PRESET_AWAY if payload[1] & 0x0F == 0x01 else PRESET_NONE
+        return mode, preset, float(payload[2])
+
     def _handle_thermostat(self, frame: PacketFrame) -> list[DeviceState] | None:
         states: list[DeviceState] = []
         # Received command and query frames only label a later change.
@@ -507,9 +527,8 @@ class KocomController:
                 device_index=0,
                 sub_type=SubType.NONE,
             )
-            havc_mode = HVACMode.HEAT if frame.payload[0] >> 4 == 0x01 else HVACMode.OFF
-            preset_mode = PRESET_AWAY if frame.payload[1] & 0x0F == 0x01 else PRESET_NONE
-            target_temp = float(frame.payload[2])
+            settings = self._decode_thermostat_settings(frame.payload)
+            hvac_mode, preset_mode, target_temp = settings
             current_temp = float(frame.payload[4])
             hot_temp = frame.payload[3]
             heat_temp = frame.payload[5]
@@ -527,14 +546,13 @@ class KocomController:
                 "temp_step": 1.0,
             }
             state = {
-                "hvac_mode": havc_mode,
+                "hvac_mode": hvac_mode,
                 "preset_mode": preset_mode,
                 "target_temp": target_temp,
                 "current_temp": current_temp,
             }
             dev = DeviceState(key=key, platform=Platform.CLIMATE, attribute=attribute, state=state)
             if is_live_status and not restore_mode:
-                settings = (havc_mode, preset_mode, target_temp)
                 previous = self._thermo_settings.get(frame.dev_room)
                 self._note_report_for_revert(frame, previous, settings)
                 label = self._change_label(frame.dev_room, settings)
@@ -700,7 +718,9 @@ class KocomController:
 
     def _handle_elevator(self, frame: PacketFrame) -> list[DeviceState]:
         if (
-            frame.raw[2:5] == b"\x30\xbc\x00"
+            frame.raw[2] == 0x30
+            and 0xBC <= frame.raw[3] <= 0xBF
+            and frame.raw[4] == 0x00
             and frame.dest == b"\x01\x00"
             and frame.src[0] == 0x44
             and frame.command == 0x01
@@ -855,13 +875,13 @@ class KocomController:
             peer = bytes((0x44, key.room_index))
             if (frame.dest, frame.src) not in ((b"\x01\x00", peer), (peer, b"\x01\x00")):
                 return False
-            if raw[3] == 0xBC:
+            if 0xBC <= raw[3] <= 0xBF:
                 return (
                     frame.dest == b"\x01\x00"
                     and frame.command == 0x00
                     and frame.payload[0] in (0x01, 0x02, 0x03)
                 )
-            return raw[3] == 0xDC and frame.payload[0] in (0x00, 0x01, 0x02)
+            return 0xDC <= raw[3] <= 0xDF and frame.payload[0] in (0x00, 0x01, 0x02)
 
         return self._match_key_and(key, reported), CMD_CONFIRM_TIMEOUT
 
