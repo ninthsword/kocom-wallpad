@@ -46,11 +46,21 @@ def _run_real_ha_tests():
     from custom_components.kocom_wallpad.config_flow import KocomConfigFlow
     from custom_components.kocom_wallpad.const import (
         CONF_ACK_WAIT,
+        CONF_BOILER_DHW,
+        CONF_BOILER_HEATING,
+        CONF_BOILER_HEATING_STATE,
+        CONF_BOILER_POWER,
+        CONF_BOILER_TARGET_HOLD,
         CONF_CUTOFF_RELEASE_AFTER_LIGHT,
         CONF_REPORT_WAIT,
         DOMAIN,
     )
     from custom_components.kocom_wallpad.gateway import KocomGateway
+
+    boiler_fields = [
+        CONF_BOILER_TARGET_HOLD, CONF_BOILER_POWER, CONF_BOILER_HEATING,
+        CONF_BOILER_HEATING_STATE, CONF_BOILER_DHW,
+    ]
 
     class RealConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         async def asyncSetUp(self):
@@ -91,6 +101,35 @@ def _run_real_ha_tests():
                 schema({"host": "wallpad.example"}),
             )
 
+        async def test_boiler_setup_validates_selection_and_saves_optional_sources(self):
+            initial = {"host": "wallpad.example", "port": 8899, CONF_BOILER_TARGET_HOLD: True}
+            result = await self.flow.async_step_user(initial)
+            self.assertEqual({
+                CONF_BOILER_POWER: "invalid_boiler_source",
+                CONF_BOILER_HEATING: "invalid_boiler_source",
+            }, result.get("errors"))
+            for power, heating, token, key, expected in (
+                ("switch.boiler", "binary_sensor.heating", "heating", CONF_BOILER_POWER, "invalid_boiler_source"),
+                ("sensor.boiler", "sensor.boiler", "heating", CONF_BOILER_HEATING, "duplicate_boiler_source"),
+                ("sensor.boiler", "sensor.status", "unknown", CONF_BOILER_HEATING_STATE, "invalid_boiler_heating_state"),
+            ):
+                result = await self.flow.async_step_user({
+                    **initial, CONF_BOILER_POWER: power, CONF_BOILER_HEATING: heating,
+                    CONF_BOILER_HEATING_STATE: token,
+                })
+                self.assertEqual(expected, (result.get("errors") or {})[key])
+            self.unique_id.assert_not_awaited()
+            result = await self.flow.async_step_user({
+                **initial, CONF_BOILER_POWER: "sensor.boiler",
+                CONF_BOILER_HEATING: "binary_sensor.heating",
+            })
+            self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
+            self.assertEqual({
+                **initial, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False,
+                CONF_BOILER_POWER: "sensor.boiler", CONF_BOILER_HEATING: "binary_sensor.heating",
+                CONF_BOILER_HEATING_STATE: "heating", CONF_BOILER_DHW: None,
+            }, result.get("data"))
+
         async def test_invalid_fields_do_not_set_unique_id(self):
             for host, port, errors in (
                 ("", 8899, {"host": "invalid_host"}),
@@ -125,7 +164,10 @@ def _run_real_ha_tests():
                         str(key): (key.description or {}).get("suggested_value")
                         for key in schema.schema
                     }
-                    self.assertEqual({"host": host, "port": port, "cutoff_release_after_light": None}, suggested)
+                    self.assertEqual({
+                        "host": host, "port": port, "cutoff_release_after_light": None,
+                        **dict.fromkeys(boiler_fields),
+                    }, suggested)
 
         async def test_tcp_and_serial_keep_spelling_and_identity(self):
             for host, port, expected_port in (
@@ -184,7 +226,7 @@ def _run_real_ha_tests():
                 self.assertEqual("단말기 상태 보고 대기", reconfigure["data"][CONF_REPORT_WAIT])
                 self.assertIn("기본값은 1초", reconfigure["data_description"][CONF_ACK_WAIT])
                 self.assertIn("기본값은 5초", reconfigure["data_description"][CONF_REPORT_WAIT])
-                self.assertEqual("통신 설정을 저장했습니다.", config["abort"]["reconfigure_successful"])
+                self.assertEqual("설정을 저장했습니다.", config["abort"]["reconfigure_successful"])
 
     class NativeReconfigureTests(unittest.IsolatedAsyncioTestCase):
         async def asyncSetUp(self):
@@ -235,10 +277,11 @@ def _run_real_ha_tests():
             self.assertEqual(FlowResultType.FORM, form.get("type"))
             schema = form.get("data_schema")
             assert schema is not None
-            self.assertEqual([self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT], list(map(str, schema.schema)))
+            self.assertEqual([self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, *boiler_fields], list(map(str, schema.schema)))
             self.assertEqual(
-                {self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report},
-                {str(key): key.description["suggested_value"] for key in schema.schema},
+                {self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report,
+                 CONF_BOILER_TARGET_HOLD: False, CONF_BOILER_HEATING_STATE: "heating"},
+                {str(key): key.description["suggested_value"] for key in schema.schema if key.description},
             )
             self.assertEqual({}, schema({}))
             for key, step in ((CONF_ACK_WAIT, 0.1), (CONF_REPORT_WAIT, 0.5)):
@@ -248,6 +291,47 @@ def _run_real_ha_tests():
                 ))
                 self.assertIsNone(selector.config.get("min"))
                 self.assertIsNone(selector.config.get("max"))
+
+        async def test_managed_boiler_reconfigure_validates_sources_and_can_be_disabled(self):
+            form = await self.open_reconfigure()
+            form = await self.submit(form, {CONF_BOILER_TARGET_HOLD: True})
+            self.assertEqual({
+                CONF_BOILER_POWER: "invalid_boiler_source",
+                CONF_BOILER_HEATING: "invalid_boiler_source",
+            }, form.get("errors"))
+            self.reload.assert_not_called()
+            self.hass.states.async_set("sensor.boiler_status", "idle", {
+                "options": ["idle", "firing"],
+            })
+            settings = {
+                CONF_BOILER_TARGET_HOLD: True,
+                CONF_BOILER_POWER: "sensor.boiler_power",
+                CONF_BOILER_HEATING: "sensor.boiler_status",
+                CONF_BOILER_HEATING_STATE: "heating",
+            }
+            form = await self.submit(form, settings)
+            self.assertEqual({
+                CONF_BOILER_DHW: "boiler_dhw_required",
+            }, form.get("errors"))
+            settings[CONF_BOILER_DHW] = "binary_sensor.boiler_dhw"
+            form = await self.submit(form, settings)
+            self.assertEqual({
+                CONF_BOILER_HEATING_STATE: "invalid_boiler_heating_state",
+            }, form.get("errors"))
+            settings[CONF_BOILER_HEATING_STATE] = "firing"
+            result = await self.submit(form, settings)
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assert_identity()
+            self.assertEqual(settings, {key: self.entry.data[key] for key in settings})
+            self.reload.assert_called_once_with(self.entry.entry_id)
+            form = await self.open_reconfigure()
+            schema = form.get("data_schema")
+            assert schema is not None
+            suggested = {str(key): key.description["suggested_value"] for key in schema.schema if key.description}
+            self.assertEqual(settings, {key: suggested[key] for key in settings})
+            result = await self.submit(form, {CONF_BOILER_TARGET_HOLD: False})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertIs(False, self.entry.data[CONF_BOILER_TARGET_HOLD])
 
         async def test_native_update_persists_settings_and_reloads_only_changes(self):
             for value in (True, True, False, False):

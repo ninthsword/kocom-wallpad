@@ -145,6 +145,14 @@ Describer = Callable[[Event], dict[str, Any]]
 
 @pytest.mark.asyncio
 async def test_attributes_events_and_translations(hass: HomeAssistant, wallpad: Wallpad) -> None:
+    for language, label in (
+        ("ko", "단말기가 보고한 희망온도"),
+        ("en", "Reported target temperature"),
+    ):
+        translated = await async_get_translations(hass, language, "entity", {DOMAIN})
+        assert translated[
+            f"component.{DOMAIN}.entity.climate.thermostat.state_attributes.reported_target_temperature.name"
+        ] == label
     before = hass.states.get(wallpad.entity_id)
     assert before is not None and before.state == "heat"
     assert before.attributes["physical_state_confirmed"] is True

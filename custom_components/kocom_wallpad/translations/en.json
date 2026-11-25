@@ -7,30 +7,50 @@
                 "data": {
                     "host": "Host",
                     "port": "Port",
-                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신"
+                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
+                    "boiler_target_hold": "Hold displayed heating setpoint",
+                    "boiler_power": "Boiler instantaneous power",
+                    "boiler_heating": "Boiler heating status",
+                    "boiler_heating_state": "Active heating state",
+                    "boiler_dhw": "Boiler hot-water status"
                 },
                 "data_description": {
                     "host": "If it is serial communication, enter Host and ignore Port.",
-                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다."
+                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
+                    "boiler_target_hold": "Keep the Home Assistant setpoint displayed for up to 60 seconds while checking for a boiler start. Off by default.",
+                    "boiler_power": "Select an instantaneous power sensor that reports W or kW.",
+                    "boiler_heating": "Select a heating-only binary sensor or a sensor that reports heating or combustion. A status sensor also requires a hot-water input.",
+                    "boiler_heating_state": "Enter the exact state a status sensor reports when heating or combustion is active. Defaults to heating.",
+                    "boiler_dhw": "Select a binary sensor that turns on during hot-water use. This is optional with a heating-only binary sensor."
                 }
             },
             "reconfigure": {
-                "description": "조명 명령 뒤의 추가 송신 여부와 단말기의 확인 응답 및 상태 보고 대기 시간을 설정하세요.",
+                "description": "통신 및 난방 표시 설정을 변경하세요.",
                 "data": {
                     "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
                     "ack_wait": "단말기 확인 응답 대기",
-                    "report_wait": "단말기 상태 보고 대기"
+                    "report_wait": "단말기 상태 보고 대기",
+                    "boiler_target_hold": "Hold displayed heating setpoint",
+                    "boiler_power": "Boiler instantaneous power",
+                    "boiler_heating": "Boiler heating status",
+                    "boiler_heating_state": "Active heating state",
+                    "boiler_dhw": "Boiler hot-water status"
                 },
                 "data_description": {
                     "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
                     "ack_wait": "난방 요청을 보낸 뒤 단말기의 확인 응답을 기다리는 시간입니다. 0.5초부터 3초까지 설정할 수 있으며 기본값은 1초입니다.",
-                    "report_wait": "확인 응답을 받은 난방 명령이나 조회의 상태 보고를 송신 시점부터 기다리는 시간입니다. 2초부터 10초까지 설정할 수 있으며 기본값은 5초입니다."
+                    "report_wait": "확인 응답을 받은 난방 명령이나 조회의 상태 보고를 송신 시점부터 기다리는 시간입니다. 2초부터 10초까지 설정할 수 있으며 기본값은 5초입니다.",
+                    "boiler_target_hold": "Keep the Home Assistant setpoint displayed for up to 60 seconds while checking for a boiler start. Off by default.",
+                    "boiler_power": "Select an instantaneous power sensor that reports W or kW.",
+                    "boiler_heating": "Select a heating-only binary sensor or a sensor that reports heating or combustion. A status sensor also requires a hot-water input.",
+                    "boiler_heating_state": "Enter the exact state a status sensor reports when heating or combustion is active. Defaults to heating.",
+                    "boiler_dhw": "Select a binary sensor that turns on during hot-water use. This is optional with a heating-only binary sensor."
                 }
             }
         },
         "abort": {
             "single_instance_allowed": "Only a single configuration is allowed.",
-            "reconfigure_successful": "통신 설정을 저장했습니다."
+            "reconfigure_successful": "설정을 저장했습니다."
         },
         "error": {
             "invalid_host": "Enter a host or serial device path.",
@@ -39,7 +59,12 @@
             "invalid_cutoff_release": "추가 송신 여부를 켜짐 또는 꺼짐으로 선택하세요.",
             "invalid_ack_wait": "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요.",
             "invalid_report_wait": "상태 보고 대기 시간은 2초부터 10초 사이로 입력하세요.",
-            "report_wait_shorter_than_ack_wait": "상태 보고 대기 시간은 확인 응답 대기 시간과 같거나 길어야 합니다."
+            "report_wait_shorter_than_ack_wait": "상태 보고 대기 시간은 확인 응답 대기 시간과 같거나 길어야 합니다.",
+            "invalid_boiler_target_hold": "Choose whether to hold the displayed heating setpoint.",
+            "invalid_boiler_source": "Select a sensor entity for this field.",
+            "duplicate_boiler_source": "Choose a different entity for each field.",
+            "invalid_boiler_heating_state": "Enter a valid active heating state reported by the sensor.",
+            "boiler_dhw_required": "Select a hot-water binary sensor when using a status sensor."
         }
     },
     "entity": {
@@ -77,6 +102,9 @@
                             "device": "Thermostat",
                             "unknown": "Unknown"
                         }
+                    },
+                    "reported_target_temperature": {
+                        "name": "Reported target temperature"
                     },
                     "change_time": {
                         "name": "Change time"

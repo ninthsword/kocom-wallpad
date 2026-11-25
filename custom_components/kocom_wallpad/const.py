@@ -27,6 +27,11 @@ PACKET_LEN = 21
 CONF_CUTOFF_RELEASE_AFTER_LIGHT = "cutoff_release_after_light"
 CONF_ACK_WAIT = "ack_wait"
 CONF_REPORT_WAIT = "report_wait"
+CONF_BOILER_TARGET_HOLD = "boiler_target_hold"
+CONF_BOILER_POWER = "boiler_power"
+CONF_BOILER_HEATING = "boiler_heating"
+CONF_BOILER_HEATING_STATE = "boiler_heating_state"
+CONF_BOILER_DHW = "boiler_dhw"
 
 DEFAULT_TCP_PORT = 8899
 RECV_POLL_SEC = 0.05  # 50ms polling

@@ -29,6 +29,12 @@ LISTED_ENTITIES = ("엘리베이터 0-0", "움직임 감지기(현관) 0-0", "�
 CUTOFF_OPTION = "조명 명령 후 일괄소등 해제 추가 송신"
 ACK_WAIT = "단말기 확인 응답 대기"
 REPORT_WAIT = "단말기 상태 보고 대기"
+BOILER_OPTION = "난방 희망온도 표시 유지"
+BOILER_POWER = "보일러 순간 소비 전력"
+BOILER_HEATING = "보일러 난방 상태"
+BOILER_ERROR = "이 항목에 맞는 센서 엔티티를 선택하세요."
+PREVIEW_POWER = ("검증 보일러 전력", "sensor.kocom_preview_boiler_power")
+PREVIEW_HEATING = ("검증 보일러 난방", "binary_sensor.kocom_preview_boiler_heating")
 ACK_WAIT_ERROR = "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요."
 PORT_ERROR = "TCP 포트는 1부터 65535 사이의 값으로 입력하세요."
 SEARCH = "공기질"
@@ -208,6 +214,28 @@ def settings_captures(page: Page, shots: Shots, desktop: str, phone: str) -> Non
     page.set_viewport_size(DESKTOP)
 
 
+def select_boiler_source(
+    page: Page, flow: Locator, label: str, source: tuple[str, str]
+) -> None:
+    """Select a real fixture entity through Home Assistant's entity picker."""
+    picker = flow.locator("ha-entity-picker").filter(has_text=label)
+    trigger = picker.locator("ha-picker-field button").first
+    expect(trigger).to_be_visible()
+    keyboard_reach(page, trigger)
+    trigger.click()
+    name, entity_id = source
+    option = page.get_by_text(name, exact=True).filter(visible=True)
+    see(option, entity_id, "boiler entity picker")
+    option.first.click()
+    expect(picker).to_contain_text(name)
+
+
+def assert_boiler_sources(flow: Locator) -> None:
+    for label, (name, _) in ((BOILER_POWER, PREVIEW_POWER), (BOILER_HEATING, PREVIEW_HEATING)):
+        picker = flow.locator("ha-entity-picker").filter(has_text=label)
+        expect(picker).to_contain_text(name)
+
+
 def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
     """Validate, save and cancel changes to the native settings at both sizes."""
     page.goto(base + "/config/integrations/integration/kocom_wallpad")
@@ -224,8 +252,13 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
     }""", f"2-255_0-0:{HOST}")
     cutoff_entity_id = cutoff["entity_id"]
     print("Settings availability target: " + json.dumps(cutoff, ensure_ascii=False))
+    page.wait_for_function("""ids => {
+        const states = document.querySelector('home-assistant').hass.states;
+        return ids.every(id => states[id] && !['unknown', 'unavailable'].includes(states[id].state));
+    }""", arg=[PREVIEW_POWER[1], PREVIEW_HEATING[1]], timeout=WAIT_MS)
     flow = page.locator("dialog-data-entry-flow")
     checkbox = flow.get_by_role("checkbox", name=CUTOFF_OPTION)
+    hold = flow.get_by_role("checkbox", name=BOILER_OPTION)
     ack = flow.get_by_role("spinbutton", name=ACK_WAIT)
     report = flow.get_by_role("spinbutton", name=REPORT_WAIT)
 
@@ -248,7 +281,7 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         see(checkbox, CUTOFF_OPTION, "reconfigure")
         dialog = page.get_by_role("dialog").filter(visible=True).last
         contained_focus(dialog, "entry")
-        expect(flow.get_by_role("textbox")).to_have_count(0)
+        expect(flow.locator("ha-entity-picker")).to_have_count(3)
         expect(flow.get_by_role("spinbutton")).to_have_count(2)
         kept(ack, ack_value, ACK_WAIT, "reconfigure")
         kept(report, report_value, REPORT_WAIT, "reconfigure")
@@ -306,6 +339,7 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         dialog, _trigger = open_settings()
         width = viewport["width"]
         expect(checkbox).not_to_be_checked()
+        expect(hold).not_to_be_checked()
         shots.take(page, f"17-reconfigure-form-{width}")
         expect(checkbox).to_be_focused()
         contained_focus(dialog, "checkbox Space activation")
@@ -336,10 +370,32 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         expect(checkbox).to_be_checked()
         shots.take(page, f"17-reconfigure-error-{width}")
         ack.fill("1.5")
+        keyboard_reach(page, hold)
+        hold.press("Space")
+        expect(hold).to_be_checked()
+        # Opting out keeps valid selections for the next visit. Clear them
+        # through the native controls to exercise recovery at each viewport.
+        for label, (name, _) in ((BOILER_POWER, PREVIEW_POWER), (BOILER_HEATING, PREVIEW_HEATING)):
+            picker = flow.locator("ha-entity-picker").filter(has_text=label)
+            clear = picker.locator("ha-icon-button.clear button")
+            if clear.count():
+                clear.click()
+                expect(picker).not_to_contain_text(name)
+        submit(dialog)
+        see(flow.get_by_text(BOILER_ERROR, exact=True).first, BOILER_ERROR, "boiler source error")
+        shots.take(page, f"17-boiler-source-error-{width}")
+        select_boiler_source(page, flow, BOILER_POWER, PREVIEW_POWER)
+        select_boiler_source(page, flow, BOILER_HEATING, PREVIEW_HEATING)
+        assert_boiler_sources(flow)
         save(dialog)
         dialog, trigger = open_settings("1.5", "6.5")
         expect(checkbox).to_be_checked()
+        expect(hold).to_be_checked()
+        assert_boiler_sources(flow)
         shots.take(page, f"17-reconfigure-on-{width}")
+        hold.scroll_into_view_if_needed()
+        shots.take(page, f"17-boiler-saved-{width}")
+        keyboard_reach(page, checkbox, reverse=True)
         expect(checkbox).to_be_focused()
         contained_focus(dialog, "checkbox Space activation before cancel")
         checkbox.press("Space")
@@ -367,11 +423,15 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         contained_focus(dialog, "checkbox Space activation")
         checkbox.press("Space")
         expect(checkbox).not_to_be_checked()
+        keyboard_reach(page, hold)
+        hold.press("Space")
+        expect(hold).not_to_be_checked()
         ack.fill("1")
         report.fill("5")
         save(dialog)
         dialog, trigger = open_settings()
         expect(checkbox).not_to_be_checked()
+        expect(hold).not_to_be_checked()
         shots.take(page, f"18-reconfigure-off-{width}")
         page.keyboard.press("Escape")
         expect(dialog).not_to_be_visible()
@@ -436,6 +496,18 @@ def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
     keyboard_reach(page, checkbox, reverse=True)
     checkbox.press("Space")
     expect(checkbox).not_to_be_checked()
+    flow = page.locator("dialog-data-entry-flow")
+    hold = flow.get_by_role("checkbox", name=BOILER_OPTION)
+    expect(hold).not_to_be_checked()
+    keyboard_reach(page, hold)
+    hold.press("Space")
+    expect(hold).to_be_checked()
+    page.get_by_role("button", name=re.compile("^(확인|제출)$")).click()
+    see(flow.get_by_text(BOILER_ERROR, exact=True).first, BOILER_ERROR, "setup boiler source error")
+    settings_captures(page, shots, "05-flow-boiler-error-1440", "05-flow-boiler-error-390")
+    keyboard_reach(page, hold)
+    hold.press("Space")
+    expect(hold).not_to_be_checked()
     settings_captures(page, shots, "05-flow-user", "05-flow-user-390")
     page.get_by_role("button", name=re.compile("^(확인|제출)$")).click()
 

@@ -50,6 +50,7 @@ def _install_homeassistant_shims() -> None:
     _set_attributes(const, Platform=Platform)
     _set_attributes(const, UnitOfTemperature=types.SimpleNamespace(CELSIUS="°C"))
     _set_attributes(const, ATTR_TEMPERATURE="temperature")
+    _set_attributes(const, ATTR_RESTORED="restored", ATTR_UNIT_OF_MEASUREMENT="unit_of_measurement")
     _set_attributes(const, CONF_HOST="host")
     _set_attributes(const, CONF_PORT="port")
     _set_attributes(const, EVENT_HOMEASSISTANT_STOP="stop")
@@ -57,7 +58,8 @@ def _install_homeassistant_shims() -> None:
 
     core = _module("homeassistant.core")
     _set_attributes(core, HomeAssistant=object)
-    _set_attributes(core, Event=object)
+    _set_attributes(core, Event=object, EventStateChangedData=dict, State=object)
+    _set_attributes(core, valid_entity_id=lambda value: value.count(".") == 1 and all(value.split(".")))
     _set_attributes(core, callback=lambda function: function)
 
     class _Context:
@@ -161,6 +163,8 @@ def _install_homeassistant_shims() -> None:
     dispatcher = _module("homeassistant.helpers.dispatcher")
     _set_attributes(dispatcher, async_dispatcher_send=lambda *args, **kwargs: None)
     _set_attributes(dispatcher, async_dispatcher_connect=lambda *_args, **_kwargs: lambda: None)
+    event = _module("homeassistant.helpers.event")
+    _set_attributes(event, async_track_state_change_event=lambda *_args, **_kwargs: lambda: None)
     entity_platform = _module("homeassistant.helpers.entity_platform")
     _set_attributes(entity_platform, AddEntitiesCallback=object)
     exceptions = _module("homeassistant.exceptions")
