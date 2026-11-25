@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from time import monotonic
 from typing import Any, Literal, cast
@@ -28,7 +28,10 @@ from homeassistant.helpers.event import async_track_state_change_event
 
 from . import const
 from .boiler import (
+    HEATING_BEFORE_REPORT,
+    POWER_BEFORE_REPORT,
     POWER_RISE_WATTS,
+    TARGET_HOLD_CAP_SECONDS,
     TARGET_HOLD_SECONDS,
     BoilerObservation,
     boiler_sources,
@@ -112,6 +115,11 @@ class ThermostatBusStats:
     command_reverts: int = 0
     late_command_reports: int = 0
     missing_command_reports: int = 0
+    target_holds_started: int = 0
+    target_holds_confirmed: int = 0
+    target_holds_adopted: int = 0
+    target_holds_expired: int = 0
+    target_holds_superseded: int = 0
 
 
 @dataclass(slots=True)
@@ -148,6 +156,7 @@ class _CommandWatch:
     waiter: _PendingWaiter
     previous: ThermostatSettings
     deadline: float
+    owned_until: float
     thermostat_acknowledged: bool = False
     confirmed_report: tuple[ThermostatSettings, bytes] | None = None
     wallpad_acknowledged: bool = False
@@ -158,6 +167,7 @@ class _CommandWatch:
     exact_ack_at: float | None = None
     exact_wallpad_ack: bool = False
     target_eligible: bool = False
+    target_skip_logged: bool = False
 
     def disqualify_target(self) -> None:
         self.target_eligible = False
@@ -173,11 +183,20 @@ class _TargetHold:
     commanded_target: float
     owned_packets: tuple[bytes, ...]
     owned_until: float
+    started_at: float
+    until: datetime
     observation: BoilerObservation | None
     timer: asyncio.TimerHandle | None = None
+    confirmed: bool = False
 
     def expired(self, now: float) -> bool:
         return self.timer is not None and now >= self.timer.when()
+
+
+_TargetHoldEnd = Literal["adopted", "expired", "superseded", "connection"]
+_OTHER_ROOM_NOT_IDLE = "다른 방이 난방을 요청했거나 상태가 확인되지 않음"
+_NOT_HA_TARGET_RAISE = "Home Assistant가 올린 난방 희망온도가 아님"
+_CURRENT_OUTSIDE_HOLD_RANGE = "현재 온도가 이전 희망온도 이상, 명령 온도 미만 범위를 벗어남"
 
 
 def _is_exact_ack(frame: PacketFrame, packet: bytes) -> bool:
@@ -308,6 +327,7 @@ class KocomGateway:
         self._boiler_unsubscribe: Callable[[], None] | None = None
         self._boiler_freshness_timer: asyncio.TimerHandle | None = None
         self._target_holds: dict[int, _TargetHold] = {}
+        self._target_hold_ends: dict[int, _TargetHoldEnd] = {}
 
     async def async_start(self) -> None:
         self._stopping = False
@@ -489,9 +509,12 @@ class KocomGateway:
             transmission = self._thermostat_writes.get(room)
             hold = self._target_holds.get(room)
             packets: tuple[bytes, ...] = ()
-            if transmission is not None and transmission.command_ack is not None:
+            if (
+                transmission is not None and transmission.command_ack is not None
+                and now < transmission.started_at + const.REVERT_WATCH_SEC
+            ):
                 packets += (*transmission.prior_packets, transmission.packet)
-            if watch is not None:
+            if watch is not None and now < watch.owned_until:
                 packets += (watch.packet,)
                 if watch.transmission is not None:
                     packets += watch.transmission.prior_packets
@@ -501,7 +524,10 @@ class KocomGateway:
                 frame.raw == packet if kind == "wallpad_command" else _is_exact_ack(frame, packet)
                 for packet in packets
             )
-            if kind == "thermostat_ack" and watch is not None and _is_exact_ack(frame, watch.packet):
+            if (
+                kind == "thermostat_ack" and watch is not None and now < watch.owned_until
+                and _is_exact_ack(frame, watch.packet)
+            ):
                 if watch.exact_ack_at is None:
                     watch.exact_ack_at = now
             self._invalidate_room_attribution(room)
@@ -509,11 +535,12 @@ class KocomGateway:
                 self._override_target(room)
 
         if watch is not None:
-            if kind == "wallpad_command" and frame.raw == watch.packet:
-                return
-            if kind == "thermostat_ack" and frame.payload[:3] == watch.packet[10:13]:
-                watch.thermostat_acknowledged = True
-                return
+            if now < watch.owned_until:
+                if kind == "wallpad_command" and frame.raw == watch.packet:
+                    return
+                if kind == "thermostat_ack" and frame.payload[:3] == watch.packet[10:13]:
+                    watch.thermostat_acknowledged = True
+                    return
             del self._command_watches[room]
         self._end_late_query_report(room)
 
@@ -542,21 +569,32 @@ class KocomGateway:
         # Bind after the actual waiter hit and classify a later report before publishing it.
         if watch is None or before_dispatch != (watch.confirmed_report is not None):
             return
+        raw = getattr(dev, "_packet", None)
+        settings = self._thermostat_settings(dev)
+        confirmed = watch.confirmed_report
+        is_revert = (
+            confirmed is not None and settings == watch.previous
+            and watch.thermostat_acknowledged and watch.wallpad_acknowledged
+        )
         if expired:
+            if is_revert and isinstance(raw, bytes) and len(raw) == const.PACKET_LEN and raw[3] == 0xBC:
+                self._log_target_hold_skipped(room, watch, "되돌림 보고가 감시 기한을 넘김", deduplicate=False)
             watch.disqualify_target()
             del self._command_watches[room]
             return
-        raw = getattr(dev, "_packet", None)
-        settings = self._thermostat_settings(dev)
         if not isinstance(raw, bytes) or len(raw) != const.PACKET_LEN or settings is None:
             return
         if raw[3] & 0x0F != 0x0C:
-            if watch.confirmed_report is None or settings != watch.confirmed_report[0]:
+            if confirmed is None or settings != confirmed[0]:
+                if is_revert or watch.target_eligible:
+                    self._log_target_hold_skipped(room, watch, "재전송된 상태 보고")
                 watch.disqualify_target()
             return
         if raw[3] != 0xBC:
+            if is_revert or watch.target_eligible:
+                self._log_target_hold_skipped(room, watch, "일치하는 첫 상태 보고가 아님")
             watch.disqualify_target()
-        if (confirmed := watch.confirmed_report) is None:
+        if confirmed is None:
             future = watch.waiter.future
             if future.done() and not future.cancelled() and future.result() is dev:
                 if settings == watch.previous:
@@ -565,17 +603,20 @@ class KocomGateway:
                     watch.confirmed_report = (settings, PacketFrame(raw).payload)
                     self._confirm_boiler_observation(watch, dev, settings)
             elif settings != watch.previous:
+                if watch.target_eligible:
+                    self._log_target_hold_skipped(room, watch, "명령과 일치하지 않는 상태 보고")
                 watch.disqualify_target()
         elif settings != confirmed[0]:
             del self._command_watches[room]
-            if watch.thermostat_acknowledged and watch.wallpad_acknowledged and settings == watch.previous:
+            if is_revert:
                 watch.reverted = True
                 if watch.written:
                     self._log_command_revert(room, confirmed[0], settings)
                     self._maybe_hold_target(dev, watch, confirmed[0])
+                else:
+                    self._log_target_hold_skipped(room, watch, "명령 송신 처리 중", deduplicate=False)
 
     def _other_rooms_idle(self, room: int) -> bool:
-        now = monotonic()
         keys = self._bootstrap_registry_keys | {
             dev.key for dev in self.registry.all_by_platform(Platform.CLIMATE)
             if self._is_primary_thermostat(dev)
@@ -584,12 +625,10 @@ class KocomGateway:
             if key.room_index == room:
                 continue
             dev = self.registry.get(key)
-            received = self._primary_report_times.get(key.key)
             settings = self._thermostat_settings(dev)
             if (
                 dev is None or not isinstance(dev.state, dict) or settings is None
-                or received is None or not self.is_device_state_confirmed(key)
-                or now - received >= THERMOSTAT_STALE_AFTER
+                or not self.is_device_state_confirmed(key)
             ):
                 return False
             current = _temperature(dev.state.get("current_temp"))
@@ -598,30 +637,35 @@ class KocomGateway:
                 return False
         return True
 
-    def _pending_boiler_observations(self) -> dict[int, BoilerObservation]:
+    def _pending_boiler_observations(self, *, published_at: datetime | None = None) -> dict[int, BoilerObservation]:
+        now = asyncio.get_running_loop().time()
         observations = {
             room: watch.item.boiler_observation for room, watch in self._command_watches.items()
             if watch.item is not None and watch.item.boiler_observation is not None
-            and watch.deadline > asyncio.get_running_loop().time()
+            and now < watch.deadline
         }
         item = self._active_item
         if item is not None and item.boiler_observation is not None and self._is_current_action(item):
-            observations.setdefault(item.key.room_index, item.boiler_observation)
+            room = item.key.room_index
+            watch = self._command_watches.get(room)
+            if room not in self._target_holds and (watch is None or watch.item is not item):
+                observations.setdefault(room, item.boiler_observation)
         observations.update({
             room: hold.observation for room, hold in self._target_holds.items()
-            if hold.timer is not None and hold.observation is not None
+            if not hold.confirmed and hold.observation is not None and not hold.expired(now)
+            and (published_at is None or published_at < hold.until)
         })
         return observations
 
     def _invalidate_room_attribution(self, room: int) -> None:
         for other, observation in self._pending_boiler_observations().items():
             if other != room:
-                observation.valid = False
+                observation.invalidate("다른 방의 명령 또는 확인 응답을 받음")
 
-    def _check_boiler_rooms(self) -> None:
-        for room, observation in self._pending_boiler_observations().items():
+    def _check_boiler_rooms(self, observations: dict[int, BoilerObservation]) -> None:
+        for room, observation in observations.items():
             if observation.valid and not self._other_rooms_idle(room):
-                observation.valid = False
+                observation.invalidate(_OTHER_ROOM_NOT_IDLE)
 
     def _confirm_boiler_observation(
         self, watch: _CommandWatch, dev: DeviceState, settings: ThermostatSettings
@@ -630,83 +674,114 @@ class KocomGateway:
             return
         assert isinstance(dev.state, dict) and watch.item is not None
         current = _temperature(dev.state.get("current_temp"))
-        watch.target_eligible = (
-            current is not None and settings[:2] == watch.previous[:2]
-            and watch.previous[2] <= current < settings[2]
-        )
+        if settings[:2] != watch.previous[:2] or settings[2] <= watch.previous[2]:
+            watch.target_eligible = False
+            self._log_target_hold_skipped(dev.key.room_index, watch, _NOT_HA_TARGET_RAISE)
+        elif current is None or not watch.previous[2] <= current < settings[2]:
+            watch.target_eligible = False
+            self._log_target_hold_skipped(dev.key.room_index, watch, _CURRENT_OUTSIDE_HOLD_RANGE)
         sources = self._boiler_sources
         observation = watch.item.boiler_observation
         if watch.target_eligible and observation is not None and sources is not None:
             now = datetime.now(UTC)
             snapshot = sources.snapshot(self.hass, now)
-            observation.valid &= (
-                snapshot is not None and not snapshot[1] and snapshot[0] < observation.threshold
-                and self._other_rooms_idle(dev.key.room_index)
-            )
+            if isinstance(snapshot, str):
+                observation.invalidate(snapshot)
+            elif snapshot[1]:
+                observation.invalidate(HEATING_BEFORE_REPORT)
+            elif snapshot[0] >= observation.threshold:
+                observation.invalidate(POWER_BEFORE_REPORT)
+            elif not self._other_rooms_idle(dev.key.room_index):
+                observation.invalidate(_OTHER_ROOM_NOT_IDLE)
             observation.confirmed_at = now
+
+    def _log_target_hold_skipped(
+        self, room: int, watch: _CommandWatch, reason: str, *, deduplicate: bool = True,
+    ) -> None:
+        if self._boiler_sources is not None and (not deduplicate or not watch.target_skip_logged):
+            watch.target_skip_logged = True
+            LOGGER.debug("난방 %d번 방 희망온도 표시 유지 시작 안 함 (%s)", room, reason)
 
     def _maybe_hold_target(
         self, dev: DeviceState, watch: _CommandWatch, commanded: ThermostatSettings
     ) -> None:
-        item, transmission = watch.item, watch.transmission
-        if (
-            not watch.target_eligible or item is None or transmission is None
-            or self._stopping or self._connection_generation != item.connection_generation
-            or not self.is_device_available(dev.key)
-            or (item.future.done() and (item.future.cancelled() or not item.future.result()))
-            or watch.exact_ack_at is None or not watch.exact_wallpad_ack
-            or not transmission.started_at <= watch.exact_ack_at <= transmission.started_at + self.ack_wait
-            or (report_at := watch.waiter.received_at) is None
-            or not transmission.started_at <= report_at <= transmission.started_at + self.report_wait
-        ):
-            return
-        current = _temperature(dev.state.get("current_temp") if isinstance(dev.state, dict) else None)
-        if current is None or not watch.previous[2] <= current < commanded[2]:
+        if self._boiler_sources is None:
             return
         room = dev.key.room_index
-        hold = _TargetHold(
-            dev.key, watch.previous, commanded[2], (*transmission.prior_packets, watch.packet),
-            watch.deadline, item.boiler_observation,
-        )
-        self._target_holds[room] = hold
-        loop = asyncio.get_running_loop()
-        hold.timer = loop.call_at(
-            loop.time() + TARGET_HOLD_SECONDS, self._expire_target_hold, room, hold
-        )
-        self._corroborate_target_hold(room, hold, datetime.now(UTC))
+        item, transmission = watch.item, watch.transmission
+        current = _temperature(dev.state.get("current_temp") if isinstance(dev.state, dict) else None)
+        if not watch.target_eligible or item is None or transmission is None:
+            reason = _NOT_HA_TARGET_RAISE
+        elif self._stopping or self._connection_generation != item.connection_generation:
+            reason = "게이트웨이가 종료 중이거나 연결이 바뀜"
+        elif not self.is_device_available(dev.key):
+            reason = "난방 단말기를 사용할 수 없음"
+        elif item.future.done() and (item.future.cancelled() or not item.future.result()):
+            reason = "명령이 실패함"
+        elif (
+            watch.exact_ack_at is None or not watch.exact_wallpad_ack
+            or not transmission.started_at <= watch.exact_ack_at <= transmission.started_at + self.ack_wait
+        ):
+            reason = "대기 시간 내에 일치하는 명령 확인 응답을 받지 못함"
+        elif (
+            (report_at := watch.waiter.received_at) is None
+            or not transmission.started_at <= report_at <= transmission.started_at + self.report_wait
+        ):
+            reason = "대기 시간 내에 일치하는 상태 보고를 받지 못함"
+        elif current is None or not watch.previous[2] <= current < commanded[2]:
+            reason = _CURRENT_OUTSIDE_HOLD_RANGE
+        else:
+            loop = asyncio.get_running_loop()
+            started_at = loop.time()
+            now = datetime.now(UTC)
+            hold = _TargetHold(
+                dev.key, watch.previous, commanded[2], (*transmission.prior_packets, watch.packet),
+                watch.owned_until, started_at, now + timedelta(seconds=TARGET_HOLD_SECONDS),
+                item.boiler_observation,
+            )
+            hold.timer = loop.call_at(started_at + TARGET_HOLD_SECONDS, self._expire_target_hold, room, hold)
+            self._target_hold_ends.pop(room, None)
+            self._target_holds[room] = hold
+            self.thermostat_bus_stats.target_holds_started += 1
+            self._corroborate_target_hold(room, hold, now)
+            return
+        self._log_target_hold_skipped(room, watch, reason)
 
-    def _corroborate_target_hold(self, room: int, hold: _TargetHold, now: datetime) -> None:
+    def _corroborate_target_hold(self, room: int, hold: _TargetHold, now: datetime) -> bool:
         sources = self._boiler_sources
         observation = hold.observation
+        loop = asyncio.get_running_loop()
         if (
-            hold.timer is None or sources is None or observation is None
-            or hold.expired(asyncio.get_running_loop().time())
-            or not self.is_device_available(hold.key)
+            hold.confirmed or hold.timer is None or sources is None or observation is None
+            or hold.expired(loop.time()) or not self.is_device_available(hold.key)
         ):
-            return
+            return False
         if not self._other_rooms_idle(room):
-            observation.valid = False
-        if observation.corroborated(sources, self.hass, now):
-            hold.timer.cancel()
-            hold.timer = None
-            hold.observation = None
+            observation.invalidate(_OTHER_ROOM_NOT_IDLE)
+        if not observation.corroborated(sources, self.hass, now):
+            return False
+        hold.timer.cancel()
+        hold.timer = loop.call_later(TARGET_HOLD_CAP_SECONDS, self._expire_target_hold, room, hold)
+        hold.until = now + timedelta(seconds=TARGET_HOLD_CAP_SECONDS)
+        hold.confirmed = True
+        hold.observation = None
+        self.thermostat_bus_stats.target_holds_confirmed += 1
+        return True
 
     def _watch_boiler_freshness(self) -> None:
         self._boiler_freshness_timer = None
         sources = self._boiler_sources
         if sources is None:
             return
-        self._check_boiler_rooms()
-        observations = [
-            observation for observation in self._pending_boiler_observations().values()
-            if observation.valid
-        ]
+        pending = self._pending_boiler_observations()
+        self._check_boiler_rooms(pending)
+        observations = [observation for observation in pending.values() if observation.valid]
         if not observations:
             return
         remaining = sources.freshness_remaining(self.hass, datetime.now(UTC))
-        if remaining <= 0:
+        if isinstance(remaining, str):
             for observation in observations:
-                observation.valid = False
+                observation.invalidate(remaining)
             return
         self._boiler_freshness_timer = asyncio.get_running_loop().call_later(
             remaining, self._watch_boiler_freshness
@@ -719,14 +794,16 @@ class KocomGateway:
             return
         now = datetime.now(UTC)
         published_at = event.time_fired
-        self._check_boiler_rooms()
-        for observation in self._pending_boiler_observations().values():
+        observations = self._pending_boiler_observations(published_at=published_at)
+        self._check_boiler_rooms(observations)
+        for room, observation in observations.items():
             observation.record(
                 sources, self.hass, now, event.data["entity_id"],
                 event.data["old_state"], event.data["new_state"], published_at=published_at,
             )
-        for room, hold in self._target_holds.items():
-            self._corroborate_target_hold(room, hold, now)
+            hold = self._target_holds.get(room)
+            if hold is not None and hold.observation is observation and self._corroborate_target_hold(room, hold, now):
+                async_dispatcher_send(self.hass, self.async_signal_target_updated(hold.key.unique_id))
 
     def _expire_target_hold(self, room: int, hold: _TargetHold) -> None:
         if self._target_holds.get(room) is not hold or hold.timer is None:
@@ -735,33 +812,66 @@ class KocomGateway:
         if loop.time() < hold.timer.when():
             hold.timer = loop.call_at(hold.timer.when(), self._expire_target_hold, room, hold)
             return
-        self._clear_target_hold(room, publish=self.is_device_available(hold.key))
+        if self._stopping or not self.is_transport_available():
+            self._clear_target_hold(room, "connection")
+        elif not self.is_device_state_confirmed(hold.key):
+            self._clear_target_hold(room, "superseded")
+        else:
+            self._clear_target_hold(room, "expired", publish=True)
 
-    def _clear_target_hold(self, room: int, *, publish: bool = False) -> None:
-        if (hold := self._target_holds.pop(room, None)) is not None:
-            if hold.timer is not None:
-                hold.timer.cancel()
-            if publish:
-                async_dispatcher_send(self.hass, self.async_signal_target_updated(hold.key.unique_id))
+    def _clear_target_hold(self, room: int, reason: _TargetHoldEnd, *, publish: bool = False) -> None:
+        hold = self._target_holds.pop(room, None)
+        if hold is None:
+            return
+        if hold.timer is not None:
+            hold.timer.cancel()
+        if reason != "connection":
+            self._target_hold_ends[room] = reason
+        stats = self.thermostat_bus_stats
+        detail = ""
+        if reason == "adopted":
+            stats.target_holds_adopted += 1
+            end = "단말기가 희망온도를 채택함"
+        elif reason == "expired":
+            stats.target_holds_expired += 1
+            end = "유지 시간 만료"
+            if hold.observation is not None:
+                detail = f", {hold.observation.expiry_detail()}"
+        else:
+            stats.target_holds_superseded += 1
+            end = "연결이 바뀌거나 종료됨" if reason == "connection" else "다른 설정 또는 명령으로 종료"
+        LOGGER.debug(
+            "난방 %d번 방 희망온도 표시 유지 종료 (%s) %s, %.1f초%s",
+            room, reason, end, asyncio.get_running_loop().time() - hold.started_at, detail,
+        )
+        if publish:
+            async_dispatcher_send(self.hass, self.async_signal_target_updated(hold.key.unique_id))
 
     def _override_target(self, room: int) -> None:
-        self._clear_target_hold(room, publish=True)
+        self._clear_target_hold(room, "superseded", publish=True)
         if (watch := self._command_watches.get(room)) is not None:
+            if watch.target_eligible:
+                self._log_target_hold_skipped(room, watch, "같은 방의 새 명령 또는 다른 확인 응답")
             watch.target_eligible = False
         item = self._active_item
         if item is not None and item.key.device_type == DeviceType.THERMOSTAT and item.key.room_index == room:
             # A retry of the same service must not undo a newer decision.
             item.target_superseded = True
 
-    def held_target(self, dev: DeviceState) -> float | None:
+    def held_target(self, dev: DeviceState, *, confirmed: bool = False) -> float | None:
         hold = self._target_holds.get(dev.key.room_index)
-        if (
-            hold is not None and hold.key == dev.key and self.is_device_available(hold.key)
-            and not hold.expired(self.hass.loop.time())
-            and self._thermostat_settings(dev) == hold.previous
-        ):
+        if hold is not None and hold.key == dev.key and (not confirmed or hold.confirmed):
             return hold.commanded_target
         return None
+
+    def target_hold_attributes(self, key: DeviceKey) -> dict[str, str]:
+        room = key.room_index
+        hold = self._target_holds.get(room)
+        if hold is not None and hold.key == key:
+            return {"target_hold": "confirmed" if hold.confirmed else "pending", "target_hold_until": hold.until.isoformat()}
+        if (reason := self._target_hold_ends.get(room)) is not None:
+            return {"target_hold_end": reason}
+        return {}
 
     def _discard_query_observation(self, room: int) -> None:
         if (observation := self._query_observations.pop(room, None)) is not None:
@@ -833,7 +943,8 @@ class KocomGateway:
         self._after_command_queries.clear()
         self._command_watches.clear()
         for room in tuple(self._target_holds):
-            self._clear_target_hold(room)
+            self._clear_target_hold(room, "connection")
+        self._target_hold_ends.clear()
         self._last_thermostat_activity = None
 
     async def _read_loop(self) -> None:
@@ -939,7 +1050,7 @@ class KocomGateway:
         is_primary_report = is_live and self._is_primary_thermostat(dev)
         if is_primary_report:
             if self._boiler_sources is not None:
-                self._check_boiler_rooms()
+                self._check_boiler_rooms(self._pending_boiler_observations())
             self._primary_report_times[dev.key.key] = monotonic()
         availability_changed = False
         if is_live and dev.key.key not in self._live_device_keys:
@@ -954,15 +1065,18 @@ class KocomGateway:
         is_new, changed = self.registry.upsert(dev, allow_insert=allow_insert)
         if is_primary_report:
             if self._boiler_sources is not None:
-                self._check_boiler_rooms()
+                self._check_boiler_rooms(self._pending_boiler_observations())
             self._observe_command_report(dev, before_dispatch=True)
             room = dev.key.room_index
             hold = self._target_holds.get(room)
-            if hold is not None and (
-                hold.expired(self.hass.loop.time()) or self._thermostat_settings(dev) != hold.previous
-            ):
+            if hold is not None:
                 # This raw dispatch publishes the target and replaces the timer update.
-                self._clear_target_hold(room)
+                settings = self._thermostat_settings(dev)
+                if hold.expired(self.hass.loop.time()):
+                    self._clear_target_hold(room, "expired")
+                elif settings != hold.previous:
+                    adopted = settings == (*hold.previous[:2], hold.commanded_target)
+                    self._clear_target_hold(room, "adopted" if adopted else "superseded")
         if is_new:
             LOGGER.info("새 기기를 발견하여 등록합니다: %s", dev.key)
             async_dispatcher_send(
@@ -1475,17 +1589,20 @@ class KocomGateway:
             prior_watch = self._command_watches.pop(room, None)
             if item.target_preimage is not None and (
                 prior_watch is None or prior_watch.item is not item
-                or asyncio.get_running_loop().time() >= prior_watch.deadline
+                or asyncio.get_running_loop().time() >= prior_watch.owned_until
             ):
                 item.target_superseded = True
             if self._boiler_sources is not None:
-                self._clear_target_hold(room, publish=True)
+                self._clear_target_hold(room, "superseded", publish=True)
             if self.thermostat_bus_stats.ack_seen and self.is_device_state_confirmed(item.key):
                 current = self.registry.get(item.key)
                 previous = self._thermostat_settings(current)
                 if previous is not None:
-                    deadline = asyncio.get_running_loop().time() + const.REVERT_WATCH_SEC
-                    watch = _CommandWatch(packet, waiter, previous, deadline)
+                    started_at = self._thermostat_writes[room].started_at
+                    watch = _CommandWatch(
+                        packet, waiter, previous, started_at + self.report_wait + 3.0,
+                        started_at + const.REVERT_WATCH_SEC,
+                    )
                     self._command_watches[room] = watch
                     if current is not None and self._is_primary_thermostat(current):
                         self._begin_target_watch(item, watch)
@@ -1529,14 +1646,17 @@ class KocomGateway:
         # A retry must not erase activity seen while the earlier attempt was on the bus.
         if item.boiler_observation is None:
             snapshot = sources.snapshot(self.hass, datetime.now(UTC))
-            item.boiler_observation = BoilerObservation(
-                threshold=snapshot[0] + POWER_RISE_WATTS if snapshot is not None else 0.0,
-                valid=(
-                    snapshot is not None and not snapshot[1] and self._other_rooms_idle(room)
-                    and not any(other != room for other in self._pending_boiler_observations())
-                ),
-            )
-            if item.boiler_observation.valid and self._boiler_freshness_timer is None:
+            observation = BoilerObservation(threshold=0.0 if isinstance(snapshot, str) else snapshot[0] + POWER_RISE_WATTS)
+            if isinstance(snapshot, str):
+                observation.invalidate(f"보일러 기준 상태를 확인할 수 없음 ({snapshot})")
+            elif snapshot[1]:
+                observation.invalidate("보일러가 기준 상태에서 대기 중이 아님")
+            elif not self._other_rooms_idle(room):
+                observation.invalidate(_OTHER_ROOM_NOT_IDLE)
+            elif any(other != room for other in self._pending_boiler_observations()):
+                observation.invalidate("다른 방의 난방 시작을 확인 중")
+            item.boiler_observation = observation
+            if observation.valid and self._boiler_freshness_timer is None:
                 self._watch_boiler_freshness()
 
     @staticmethod

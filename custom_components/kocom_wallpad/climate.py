@@ -160,22 +160,24 @@ class KocomClimate(KocomBaseEntity, ClimateEntity):
     @property
     # HA declares a cached descriptor; retain dynamic property semantics.
     def extra_state_attributes(self) -> dict[str, Any]:  # pyright: ignore[reportIncompatibleVariableOverride]
-        """Expose physical confirmation and the last labelled change."""
+        """Expose physical confirmation, target hold, and the last labelled change."""
         attributes: dict[str, Any] = {
             "physical_state_confirmed": self.gateway.is_device_state_confirmed(
                 self._device.key
             )
         }
-        if self._state_is_confirmed and self._held_target() is not None:
-            attributes["reported_target_temperature"] = self._device.state["target_temp"]
+        if self._is_primary_thermostat and self._state_is_confirmed:
+            attributes.update(self.gateway.target_hold_attributes(self._device.key))
+            if "target_hold" in attributes:
+                attributes["reported_target_temperature"] = self._device.state["target_temp"]
         if self._change_source is not None:
             attributes["change_source"] = self._change_source
             attributes["change_time"] = self._change_time
         return attributes
 
-    def _held_target(self) -> float | None:
+    def _held_target(self, *, confirmed: bool = False) -> float | None:
         if self._is_primary_thermostat:
-            target = self.gateway.held_target(self._device)
+            target = self.gateway.held_target(self._device, confirmed=confirmed)
             if isinstance(target, (int, float)):
                 return target
         return None
@@ -212,7 +214,9 @@ class KocomClimate(KocomBaseEntity, ClimateEntity):
         # 2. 난방 모드일 때 동작 상태 판단
         if self.hvac_mode == HVACMode.HEAT:
             current = self.native_current_temperature
-            target = self._device.state["target_temp"]
+            target = self._held_target(confirmed=True)
+            if target is None:
+                target = self._device.state["target_temp"]
             
             # controller.py에서 값을 float로 넘겨주지만, 혹시 모를 None 체크
             if current is not None and target is not None:

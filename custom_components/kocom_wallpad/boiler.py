@@ -21,6 +21,14 @@ IDLE_STATES = frozenset(("off", "idle", "꺼짐", "대기"))
 FRESH_FOR = timedelta(seconds=60)
 POWER_RISE_WATTS = 15.0
 TARGET_HOLD_SECONDS = 60.0
+TARGET_HOLD_CAP_SECONDS = 900.0
+
+_POWER_UNREADABLE = "전력 센서 값을 읽을 수 없음"
+_HEATING_UNREADABLE = "난방 센서 값을 읽을 수 없음"
+_HOT_WATER_UNREADABLE = "온수 센서 값을 읽을 수 없음"
+_HOT_WATER_ON = "온수 사용 중"
+HEATING_BEFORE_REPORT = "일치하는 보고 전에 난방이 시작됨"
+POWER_BEFORE_REPORT = "일치하는 보고 전에 전력이 상승함"
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,33 +42,35 @@ class BoilerSources:
     def entities(self) -> tuple[str, ...]:
         return (self.power, self.heating, self.hot_water) if self.hot_water else (self.power, self.heating)
 
-    def snapshot(self, hass: HomeAssistant, now: datetime) -> tuple[float, bool] | None:
+    def snapshot(self, hass: HomeAssistant, now: datetime) -> tuple[float, bool] | str:
+        """Read current sources or return the first reason they are unusable."""
         power = read_power(hass.states.get(self.power), now)
-        heating = self.read_heating(hass.states.get(self.heating), now)
-        if power is None or heating is None:
-            return None
-        if self.hot_water and binary_value(hass.states.get(self.hot_water), now) is not False:
-            return None
+        if isinstance(power, str):
+            return power
+        heating = self.read_heating(hass.states.get(self.heating))
+        if heating is None:
+            return _HEATING_UNREADABLE
+        if self.hot_water:
+            hot_water = binary_value(hass.states.get(self.hot_water))
+            if hot_water is None:
+                return _HOT_WATER_UNREADABLE
+            if hot_water:
+                return _HOT_WATER_ON
         return power, heating
 
     def accepts_heating_token(self, state: State | None) -> bool:
         options = state.attributes.get("options") if state is not None else None
         return not isinstance(options, (tuple, list)) or self.heating_state in options
 
-    def freshness_remaining(self, hass: HomeAssistant, now: datetime) -> float:
-        """Return the lifetime of the oldest live source sample."""
-        remaining = FRESH_FOR.total_seconds()
-        for entity in self.entities:
-            state = hass.states.get(entity)
-            if state is None or not fresh(state, now):
-                return 0
-            remaining = min(remaining, (state.last_reported + FRESH_FOR - now).total_seconds())
-        return remaining
+    def freshness_remaining(self, hass: HomeAssistant, now: datetime) -> float | str:
+        """Return the remaining lifetime of the power sample or a failure reason."""
+        state = hass.states.get(self.power)
+        return _POWER_UNREADABLE if state is None else _power_freshness(state, now)
 
-    def read_heating(self, state: State | None, now: datetime) -> bool | None:
+    def read_heating(self, state: State | None) -> bool | None:
         if self.heating.startswith("binary_sensor."):
-            return binary_value(state, now)
-        if fresh(state, now) and state is not None and self.accepts_heating_token(state):
+            return binary_value(state)
+        if state is not None and not state.attributes.get(ATTR_RESTORED) and self.accepts_heating_token(state):
             if state.state == self.heating_state:
                 return True
             if state.state in IDLE_STATES:
@@ -110,29 +120,35 @@ def boiler_sources(data: object) -> tuple[BoilerSources | None, dict[str, str]]:
     return BoilerSources(entities[CONF_BOILER_POWER], heating, token, entities.get(CONF_BOILER_DHW)), {}
 
 
-def fresh(state: State | None, now: datetime) -> bool:
-    return (
-        state is not None
-        and not state.attributes.get(ATTR_RESTORED)
-        and timedelta(0) <= now - state.last_reported < FRESH_FOR
-    )
+def _power_freshness(state: State, now: datetime) -> float | str:
+    if state.attributes.get(ATTR_RESTORED):
+        return _POWER_UNREADABLE
+    age = now - state.last_reported
+    if age < timedelta(0):
+        return "전력 센서 보고 시각이 미래임"
+    if age >= FRESH_FOR:
+        return "전력 센서의 마지막 보고에서 60초 이상 지남"
+    return (FRESH_FOR - age).total_seconds()
 
 
-def read_power(state: State | None, now: datetime) -> float | None:
-    if not fresh(state, now) or state is None:
-        return None
+def read_power(state: State | None, now: datetime) -> float | str:
+    if state is None:
+        return _POWER_UNREADABLE
+    remaining = _power_freshness(state, now)
+    if isinstance(remaining, str):
+        return remaining
     unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
     if unit not in ("W", "kW"):
-        return None
+        return _POWER_UNREADABLE
     try:
         power = float(state.state) * (1000 if unit == "kW" else 1)
     except (ValueError, OverflowError):
-        return None
-    return power if isfinite(power) and power >= 0 else None
+        return _POWER_UNREADABLE
+    return power if isfinite(power) and power >= 0 else _POWER_UNREADABLE
 
 
-def binary_value(state: State | None, now: datetime) -> bool | None:
-    if fresh(state, now) and state is not None and state.state in ("on", "off"):
+def binary_value(state: State | None) -> bool | None:
+    if state is not None and not state.attributes.get(ATTR_RESTORED) and state.state in ("on", "off"):
         return state.state == "on"
     return None
 
@@ -143,9 +159,30 @@ class BoilerObservation:
 
     threshold: float
     confirmed_at: datetime | None = None
-    valid: bool = True
+    invalid_reason: str | None = None
     heating_started: bool = False
     power_crossed: bool = False
+    heating_seen: bool = False
+    power_seen: bool = False
+
+    @property
+    def valid(self) -> bool:
+        return self.invalid_reason is None
+
+    def invalidate(self, reason: str) -> None:
+        if self.invalid_reason is None:
+            self.invalid_reason = reason
+
+    def expiry_detail(self) -> str:
+        if self.invalid_reason is not None:
+            return self.invalid_reason
+        heating = "난방 시작 확인" if self.heating_started else (
+            "난방 시작 확인 후 중단" if self.heating_seen else "난방 시작 미확인"
+        )
+        power = "전력 상승 확인" if self.power_crossed else (
+            "전력 상승 확인 후 기준 미달" if self.power_seen else "전력 상승 미확인"
+        )
+        return f"{heating}, {power}"
 
     def record(
         self, sources: BoilerSources, hass: HomeAssistant, now: datetime,
@@ -154,53 +191,69 @@ class BoilerObservation:
         if not self.valid:
             return
         snapshot = sources.snapshot(hass, now)
-        if snapshot is None or not fresh(old, now) or not fresh(new, now) or new is None:
-            self.valid = False
+        if isinstance(snapshot, str):
+            self.invalidate(snapshot)
             return
         power, heating = snapshot
-        if entity_id == sources.hot_water and (
-            binary_value(old, now) is not False or binary_value(new, now) is not False
-        ):
-            self.valid = False
-            return
+        crossed = started = False
+        if entity_id == sources.power:
+            old_power, new_power = read_power(old, now), read_power(new, now)
+            if isinstance(old_power, str):
+                self.invalidate(old_power)
+                return
+            if isinstance(new_power, str):
+                self.invalidate(new_power)
+                return
+            power = new_power
+            crossed = old_power < self.threshold <= power
+        elif entity_id == sources.heating:
+            old_heating, new_heating = sources.read_heating(old), sources.read_heating(new)
+            if old_heating is None or new_heating is None:
+                self.invalidate(_HEATING_UNREADABLE)
+                return
+            heating = new_heating
+            started = not old_heating and heating
+        elif entity_id == sources.hot_water:
+            old_hot_water, new_hot_water = binary_value(old), binary_value(new)
+            if old_hot_water is None or new_hot_water is None:
+                self.invalidate(_HOT_WATER_UNREADABLE)
+                return
+            if old_hot_water or new_hot_water:
+                self.invalidate(_HOT_WATER_ON)
+                return
         confirmed_at = self.confirmed_at
         if confirmed_at is None:
             # A launch sample and later readback must bracket an idle boiler.
-            if entity_id == sources.heating:
-                heating = sources.read_heating(new, now)
-            elif entity_id == sources.power:
-                power = read_power(new, now)
-            self.valid = heating is False and power is not None and power < self.threshold
+            if heating:
+                self.invalidate(HEATING_BEFORE_REPORT)
+            elif power >= self.threshold:
+                self.invalidate(POWER_BEFORE_REPORT)
             return
-        timely = confirmed_at < published_at <= now and confirmed_at < new.last_reported <= now
+        if published_at < confirmed_at and (started or crossed):
+            self.invalidate(HEATING_BEFORE_REPORT if started else POWER_BEFORE_REPORT)
+            return
+        timely = (
+            new is not None and confirmed_at < published_at <= now
+            and confirmed_at < new.last_reported <= now
+        )
         if entity_id == sources.power:
-            old_power = read_power(old, now)
-            new_power = read_power(new, now)
-            if old_power is None or new_power is None:
-                self.valid = False
-            elif new_power < self.threshold:
+            if power < self.threshold:
                 self.power_crossed = False
-            elif old_power < self.threshold:
+            elif crossed:
                 self.power_crossed = timely
+                self.power_seen |= timely
         elif entity_id == sources.heating:
-            old_heating = sources.read_heating(old, now)
-            new_heating = sources.read_heating(new, now)
-            if old_heating is None or new_heating is None:
-                self.valid = False
-            elif not new_heating:
+            if not heating:
                 self.heating_started = False
-            elif not old_heating:
+            elif started:
                 self.heating_started = timely
+                self.heating_seen |= timely
 
     def corroborated(self, sources: BoilerSources, hass: HomeAssistant, now: datetime) -> bool:
+        if not self.valid:
+            return False
         snapshot = sources.snapshot(hass, now)
-        if snapshot is None:
-            self.valid = False
-        return (
-            self.valid
-            and self.power_crossed
-            and self.heating_started
-            and snapshot is not None
-            and snapshot[0] >= self.threshold
-            and snapshot[1]
-        )
+        if isinstance(snapshot, str):
+            self.invalidate(snapshot)
+            return False
+        return self.power_crossed and self.heating_started and snapshot[0] >= self.threshold and snapshot[1]

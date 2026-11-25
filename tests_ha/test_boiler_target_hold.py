@@ -41,6 +41,7 @@ from custom_components.kocom_wallpad.const import (
     CONF_BOILER_TARGET_HOLD,
     DOMAIN,
     EVENT_THERMOSTAT_CHANGED,
+    LOGGER,
 )
 from custom_components.kocom_wallpad.gateway import KocomGateway
 from custom_components.kocom_wallpad.transport import AsyncConnection
@@ -226,12 +227,17 @@ async def test_old_report_holds_without_a_blip_when_both_transitions_are_attribu
         rig.set_power("25")
     else:
         rig.hass.states.async_set(HEATING, "on")
-    assert rig.gateway._target_holds[3].timer is not None
+    hold = rig.gateway._target_holds[3]
+    pending_timer = hold.timer
+    assert pending_timer is not None
     if power_first:
         rig.hass.states.async_set(HEATING, "on")
     else:
         rig.set_power("0.025", "kW")
-    assert rig.gateway._target_holds[3].timer is None
+    assert hold.confirmed and pending_timer.cancelled()
+    assert hold.timer is not None and hold.timer is not pending_timer
+    assert rig.targets == [26, 26, 26]
+    assert rig.attributes["hvac_action"] == "heating"
     rig.feed(STATUS_21 + WALLPAD_ACK_21)
     assert rig.attributes["temperature"] == 26
     assert rig.sent == [COMMAND_26]
@@ -300,8 +306,9 @@ async def test_hold_requires_native_event_publication_within_confirmation_window
     assert confirmed_at < new.last_reported <= received_at
     if published_at is None:
         assert confirmed_at < event.time_fired <= received_at
-        assert hold.timer is None
-        assert rig.targets == [26, 26]
+        assert hold.confirmed and timer.cancelled()
+        assert hold.timer is not None and hold.timer is not timer
+        assert rig.targets == [26, 26, 26]
     else:
         assert event.time_fired == published_at
         assert event.time_fired <= confirmed_at or event.time_fired > received_at
@@ -382,7 +389,7 @@ async def test_enum_combustion_requires_a_recognized_idle_baseline(rig: Rig, sta
     await rig.confirm_and_revert()
     rig.hass.states.async_set(COMBUSTION, "firing", COMBUSTION_OPTIONS)
     rig.set_power("25")
-    assert (rig.gateway._target_holds[3].timer is None) == (status == "idle")
+    assert rig.gateway._target_holds[3].confirmed == (status == "idle")
 
 
 async def test_evidence_during_command_watch_survives_until_older_report(rig: Rig) -> None:
@@ -394,7 +401,9 @@ async def test_evidence_during_command_watch_survives_until_older_report(rig: Ri
     assert not rig.gateway._target_holds
     rig.feed(STATUS_21 + WALLPAD_ACK_21)
     assert rig.attributes["temperature"] == 26
-    assert rig.gateway._target_holds[3].timer is None
+    assert rig.attributes["target_hold"] == "confirmed"
+    assert rig.attributes["hvac_action"] == "heating"
+    assert rig.targets == [26, 26]
 
 
 async def test_power_drop_needs_a_new_crossing_before_corroborating(rig: Rig) -> None:
@@ -404,7 +413,7 @@ async def test_power_drop_needs_a_new_crossing_before_corroborating(rig: Rig) ->
     rig.hass.states.async_set(HEATING, "on")
     assert rig.gateway._target_holds[3].timer is not None
     rig.set_power("25")
-    assert rig.gateway._target_holds[3].timer is None
+    assert rig.gateway._target_holds[3].confirmed
 
 
 async def test_real_timer_republishes_exactly_once(rig: Rig) -> None:
@@ -433,13 +442,209 @@ async def test_evidence_received_after_deadline_cannot_confirm_a_hold(rig: Rig) 
     assert rig.targets == [26, 26, 21]
 
 
-async def test_target_getter_returns_raw_at_deadline_before_timer_callback(rig: Rig) -> None:
+async def test_target_getter_keeps_hold_until_gateway_publishes_the_end(rig: Rig) -> None:
     await rig.confirm_and_revert()
     raw = rig.gateway.registry.get(ROOM_3)
     timer = rig.gateway._target_holds[3].timer
     assert raw is not None and timer is not None
     with patch.object(asyncio.get_running_loop(), "time", return_value=timer.when()):
-        assert rig.gateway.held_target(raw) is None
+        assert rig.gateway.held_target(raw) == 26
+    rig.expire()
+    assert rig.targets == [26, 26, 21]
+    end = rig.states[-1].data["new_state"].attributes
+    assert end["target_hold_end"] == "expired"
+    assert "target_hold" not in end and "target_hold_until" not in end
+
+
+async def test_confirmed_hold_uses_its_target_until_the_cap(rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger=LOGGER.name)
+    before = datetime.now(UTC)
+    await rig.confirm_and_revert()
+    pending_until = datetime.fromisoformat(rig.attributes["target_hold_until"])
+    assert rig.attributes["target_hold"] == "pending"
+    assert pending_until.utcoffset() == timedelta(0)
+    assert before <= pending_until - timedelta(seconds=60) <= datetime.now(UTC)
+
+    rig.set_power("25")
+    loop = asyncio.get_running_loop()
+    before = datetime.now(UTC)
+    before_loop = loop.time()
+    rig.hass.states.async_set(HEATING, "on")
+    hold = rig.gateway._target_holds[3]
+    cap = hold.timer
+    assert cap is not None
+    assert before_loop <= cap.when() - 900 <= loop.time()
+    confirmed = rig.states[-1].data["new_state"].attributes
+    assert confirmed["target_hold"] == "confirmed"
+    assert confirmed["hvac_action"] == "heating"
+    until = datetime.fromisoformat(confirmed["target_hold_until"])
+    assert until.utcoffset() == timedelta(0)
+    assert before <= until - timedelta(seconds=900) <= datetime.now(UTC)
+
+    rig.feed(frame(STATUS_21, current=26) + frame(WALLPAD_ACK_21, current=26))
+    assert rig.attributes["target_hold"] == "confirmed"
+    assert rig.attributes["temperature"] == 26
+    assert rig.attributes["hvac_action"] == "idle"
+    rig.expire()
+    assert rig.targets == [26, 26, 26, 26, 21]
+    assert rig.attributes["target_hold_end"] == "expired"
+    assert "target_hold" not in rig.attributes and "target_hold_until" not in rig.attributes
+    assert rig.attributes["hvac_action"] == "idle"
+    stats = rig.gateway.thermostat_bus_stats
+    assert (stats.target_holds_started, stats.target_holds_confirmed, stats.target_holds_expired) == (1, 1, 1)
+    duration = f"{cap.when() - hold.started_at:.1f}초"
+    assert any("(expired)" in record.getMessage() and duration in record.getMessage() for record in caplog.records)
+    assert rig.sent == [COMMAND_26]
+    assert len(rig.changes) == 2
+
+
+@pytest.mark.parametrize(("end", "report", "after_deadline"), [
+    ("adopted", STATUS_26 + WALLPAD_ACK_26, False),
+    ("superseded", frame(STATUS_21, preset=1) + frame(WALLPAD_ACK_21, preset=1), False),
+    ("expired", frame(STATUS_21, target=20) + frame(WALLPAD_ACK_21, target=20), True),
+])
+async def test_report_publishes_and_retains_hold_end_reason(
+    rig: Rig, caplog: pytest.LogCaptureFixture, end: str, report: bytes, after_deadline: bool,
+) -> None:
+    caplog.set_level("DEBUG", logger=LOGGER.name)
+    await rig.confirm_and_revert()
+    hold = rig.gateway._target_holds[3]
+    if end == "adopted":
+        rig.set_power("25")
+        rig.hass.states.async_set(HEATING, "on")
+        assert rig.attributes["target_hold"] == "confirmed"
+    if after_deadline:
+        assert hold.timer is not None
+        with patch.object(asyncio.get_running_loop(), "time", return_value=hold.timer.when() + 0.001):
+            rig.feed(report)
+    else:
+        rig.feed(report)
+    ended = rig.states[-1].data["new_state"].attributes
+    assert ended["target_hold_end"] == end
+    assert "target_hold" not in ended and "target_hold_until" not in ended
+    assert "reported_target_temperature" not in ended
+    assert getattr(rig.gateway.thermostat_bus_stats, f"target_holds_{end}") == 1
+    assert sum(f"({end})" in record.getMessage() for record in caplog.records) == 1
+    rig.feed(STATUS_21 + WALLPAD_ACK_21)
+    assert rig.attributes["target_hold_end"] == end
+    await rig.confirm_and_revert()
+    assert "target_hold_end" not in rig.attributes
+
+
+async def test_disconnect_clears_visible_end_and_logs_only_connection_end(
+    rig: Rig, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger=LOGGER.name)
+    await rig.confirm_and_revert()
+    rig.expire()
+    assert rig.attributes["target_hold_end"] == "expired"
+    rig.connection.return_value = False
+    rig.gateway._sync_connection_availability()
+    rig.connection.return_value = True
+    rig.gateway._sync_connection_availability()
+    rig.feed(STATUS_21 + WALLPAD_ACK_21)
+    assert "target_hold_end" not in rig.attributes
+    await rig.confirm_and_revert()
+    rig.connection.return_value = False
+    rig.gateway._sync_connection_availability()
+    rig.connection.return_value = True
+    rig.gateway._sync_connection_availability()
+    rig.feed(STATUS_21 + WALLPAD_ACK_21)
+    assert "target_hold_end" not in rig.attributes
+    assert rig.gateway.thermostat_bus_stats.target_holds_superseded == 1
+    assert sum("(connection)" in record.getMessage() for record in caplog.records) == 1
+
+
+@pytest.mark.parametrize("rig", [{}, {
+    CONF_BOILER_HEATING: COMBUSTION, CONF_BOILER_HEATING_STATE: "연소",
+}], ids=["binary", "status"], indirect=True)
+async def test_on_change_sensors_and_older_confirmed_idle_room_allow_confirmation(rig: Rig) -> None:
+    heating = rig.gateway.entry.data[CONF_BOILER_HEATING]
+    options = {"options": ["대기", "연소"]}
+    if heating == COMBUSTION:
+        rig.hass.states.async_set(heating, "대기", options)
+    for entity_id in (heating, HOT_WATER):
+        state = rig.hass.states.get(entity_id)
+        assert state is not None
+        state.last_reported -= timedelta(minutes=10)
+    rig.feed(frame(STATUS_21, source=2) + frame(WALLPAD_ACK_21, destination=2))
+    sibling = type(ROOM_3)(ROOM_3.device_type, 2, ROOM_3.device_index, ROOM_3.sub_type)
+    rig.gateway._primary_report_times[sibling.key] -= 200
+    await rig.confirm_and_revert()
+    rig.hass.states.async_set(HOT_WATER, "off", {"observed": True})
+    rig.set_power("25")
+    if heating == COMBUSTION:
+        rig.hass.states.async_set(heating, "연소", options)
+    else:
+        rig.hass.states.async_set(heating, "on")
+    assert rig.attributes["target_hold"] == "confirmed"
+
+
+@pytest.mark.parametrize(("activity", "reason"), [
+    ("baseline", "기준 상태에서 대기 중이 아님"),
+    ("hot water", "온수 사용 중"),
+    ("other room", "다른 방이 난방을 요청했거나 상태가 확인되지 않음"),
+    ("stale power baseline", "마지막 보고에서 60초 이상 지남"),
+    ("stale power watchdog", "마지막 보고에서 60초 이상 지남"),
+    ("stale power record", "마지막 보고에서 60초 이상 지남"),
+    ("no evidence", "난방 시작 미확인, 전력 상승 미확인"),
+    ("late activity", "난방 시작 미확인, 전력 상승 미확인"),
+    ("lost power", "난방 시작 확인, 전력 상승 확인 후 기준 미달"),
+    ("early heating", "일치하는 보고 전에 난방이 시작됨"),
+])
+async def test_pending_expiry_logs_the_first_invalidation_or_missing_evidence(
+    rig: Rig, caplog: pytest.LogCaptureFixture, activity: str, reason: str,
+) -> None:
+    caplog.set_level("DEBUG", logger=LOGGER.name)
+    if activity == "baseline":
+        rig.hass.states.async_set(HEATING, "on")
+    if activity == "stale power baseline":
+        power = rig.hass.states.get(POWER)
+        assert power is not None
+        power.last_reported -= timedelta(seconds=61)
+    if activity == "early heating":
+        task = await rig.setpoint()
+        rig.hass.states.async_set(HEATING, "on")
+        rig.feed(ACK_26 + STATUS_26 + WALLPAD_ACK_26)
+        await task
+        rig.feed(STATUS_21 + WALLPAD_ACK_21)
+    else:
+        await rig.confirm_and_revert()
+
+    if activity == "hot water":
+        rig.hass.states.async_set(HOT_WATER, "on")
+        rig.feed(frame(STATUS_26, source=2))
+    elif activity == "other room":
+        rig.feed(frame(STATUS_26, source=2))
+    elif activity in ("stale power watchdog", "stale power record"):
+        power = rig.hass.states.get(POWER)
+        assert power is not None
+        power.last_reported -= timedelta(seconds=61)
+        if activity == "stale power watchdog":
+            timer = rig.gateway._boiler_freshness_timer
+            assert timer is not None
+            timer.cancel()
+            rig.gateway._watch_boiler_freshness()
+        else:
+            rig.set_power("25")
+    elif activity == "late activity":
+        timer = rig.gateway._target_holds[3].timer
+        assert timer is not None
+        with patch.object(asyncio.get_running_loop(), "time", return_value=timer.when()):
+            rig.hass.states.async_set(HEATING, "on")
+            rig.set_power("25")
+            rig.feed(frame(ACK_21, source=2) + frame(STATUS_26, source=2))
+    elif activity == "lost power":
+        rig.set_power("25")
+        rig.set_power("24")
+        rig.hass.states.async_set(HEATING, "on")
+    elif activity == "no evidence":
+        rig.set_power("11")
+    assert rig.attributes["target_hold"] == "pending"
+    rig.expire()
+    messages = [record.getMessage() for record in caplog.records if "표시 유지 종료" in record.getMessage()]
+    assert len(messages) == 1
+    assert "(expired)" in messages[0] and reason in messages[0]
 
 
 @pytest.mark.parametrize("elapsed", [0.0, 0.001], ids=["at deadline", "after deadline"])
@@ -497,6 +702,114 @@ async def test_new_own_room_decision_immediately_replaces_the_overlay(rig: Rig, 
             await task
     assert "reported_target_temperature" not in rig.attributes
     assert 3 not in rig.gateway._target_holds
+
+
+@pytest.mark.parametrize("seconds", [5.5, 8.5])
+async def test_command_revert_follows_report_wait_plus_three_seconds(
+    rig: Rig, caplog: pytest.LogCaptureFixture, seconds: float,
+) -> None:
+    caplog.set_level("DEBUG", logger=LOGGER.name)
+    task = await rig.setpoint()
+    started_at = rig.gateway._thermostat_writes[3].started_at
+    rig.feed(ACK_26 + STATUS_26 + WALLPAD_ACK_26)
+    await task
+    with patch.object(asyncio.get_running_loop(), "time", return_value=started_at + seconds):
+        rig.feed(STATUS_21 + WALLPAD_ACK_21)
+    timely = seconds < 8.0
+    assert ("target_hold" in rig.attributes) is timely
+    assert rig.gateway.thermostat_bus_stats.command_reverts == int(timely)
+    assert rig.targets == [26, 26 if timely else 21]
+    assert sum("명령 후 되돌림" in record.getMessage() for record in caplog.records) == int(timely)
+    assert sum("되돌림 보고가 감시 기한을 넘김" in record.getMessage() for record in caplog.records) == int(not timely)
+    assert rig.sent == [COMMAND_26]
+
+
+@pytest.mark.parametrize("phase", ["active transmission", "command watch", "target hold"])
+async def test_identical_wallpad_command_is_unowned_after_four_seconds(rig: Rig, phase: str) -> None:
+    gateway = rig.gateway
+    task = await rig.setpoint()
+    transmission = gateway._thermostat_writes[3]
+    item = gateway._active_item
+    assert item is not None
+    loop = asyncio.get_running_loop()
+    if phase == "active transmission":
+        rig.feed(ACK_26)
+        with patch.object(loop, "time", return_value=transmission.started_at + 4.5):
+            assert transmission.command_ack is not None and not task.done()
+            rig.feed(COMMAND_26)
+            assert item.target_superseded
+        with patch.object(loop, "time", return_value=transmission.started_at + 4.8):
+            rig.feed(STATUS_26 + WALLPAD_ACK_26)
+        await task
+        revert_at = 5.5
+    else:
+        rig.feed(ACK_26 + STATUS_26 + WALLPAD_ACK_26)
+        await task
+        if phase == "target hold":
+            rig.feed(STATUS_21 + WALLPAD_ACK_21)
+            assert rig.attributes["target_hold"] == "pending"
+        with patch.object(loop, "time", return_value=transmission.started_at + 6):
+            rig.feed(COMMAND_26)
+        if phase == "target hold":
+            assert rig.attributes["target_hold_end"] == "superseded"
+            assert gateway.thermostat_bus_stats.target_holds_superseded == 1
+        revert_at = 7
+    assert 3 not in gateway._command_watches
+    with patch.object(loop, "time", return_value=transmission.started_at + revert_at):
+        rig.feed(STATUS_21 + WALLPAD_ACK_21)
+    assert rig.attributes["temperature"] == 21
+    assert "target_hold" not in rig.attributes
+    assert rig.sent == [COMMAND_26]
+
+
+async def test_retry_after_four_seconds_cannot_start_hold_inside_revert_watch(rig: Rig) -> None:
+    gateway = rig.gateway
+    gateway.ack_wait = 0.02
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    with patch.object(gateway_module, "SEND_RETRY_GAP", 0.001):
+        task = await rig.setpoint()
+        watch = gateway._command_watches[3]
+        started_at = gateway._thermostat_writes[3].started_at
+        offset = started_at + 4.5 - real_time()
+        with patch.object(loop, "time", side_effect=lambda: real_time() + offset):
+            async with asyncio.timeout(1):
+                assert await rig.writes.get() == frame(COMMAND_26, sequence=0xBD)
+            assert started_at + 4 < gateway._thermostat_writes[3].started_at < watch.deadline
+            rig.feed(frame(ACK_26, sequence=0xDD) + STATUS_26 + WALLPAD_ACK_26 + STATUS_21 + WALLPAD_ACK_21)
+            await task
+    assert rig.targets == [26, 21]
+    assert gateway.thermostat_bus_stats.target_holds_started == 0
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("current temperature", "현재 온도가 이전 희망온도 이상, 명령 온도 미만 범위를 벗어남"),
+    ("retransmitted report", "재전송된 상태 보고"),
+    ("write draining", "명령 송신 처리 중"),
+])
+async def test_skipped_hold_logs_one_reason(
+    rig: Rig, caplog: pytest.LogCaptureFixture, failure: str, reason: str,
+) -> None:
+    caplog.set_level("DEBUG", logger=LOGGER.name)
+    if failure == "write draining":
+        rig.send_block = asyncio.Event()
+    task = await rig.setpoint()
+    raw, raw_ack = STATUS_21, WALLPAD_ACK_21
+    if failure == "current temperature":
+        raw = frame(raw, current=26)
+        raw_ack = frame(raw_ack, current=26)
+    elif failure == "retransmitted report":
+        raw = frame(raw, sequence=0xBD)
+    rig.feed(ACK_26 + STATUS_26 + WALLPAD_ACK_26 + raw + raw_ack)
+    if rig.send_block is not None:
+        rig.send_block.set()
+    await task
+    rig.feed(STATUS_21 + WALLPAD_ACK_21)
+    messages = [record.getMessage() for record in caplog.records if "표시 유지 시작 안 함" in record.getMessage()]
+    assert len(messages) == 1 and reason in messages[0]
+    assert rig.attributes["temperature"] == 21
+    assert rig.gateway.thermostat_bus_stats.target_holds_started == 0
+    assert rig.sent == [COMMAND_26]
 
 
 async def test_late_readback_with_both_exact_acks_and_same_batch_reversion_fails(rig: Rig) -> None:

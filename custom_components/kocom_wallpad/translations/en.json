@@ -106,6 +106,24 @@
                     "reported_target_temperature": {
                         "name": "Reported target temperature"
                     },
+                    "target_hold": {
+                        "name": "Target temperature hold",
+                        "state": {
+                            "pending": "Awaiting heating confirmation",
+                            "confirmed": "Heating confirmed"
+                        }
+                    },
+                    "target_hold_until": {
+                        "name": "Target temperature hold deadline"
+                    },
+                    "target_hold_end": {
+                        "name": "Target temperature hold end reason",
+                        "state": {
+                            "adopted": "Adopted by thermostat",
+                            "expired": "Expired",
+                            "superseded": "Superseded"
+                        }
+                    },
                     "change_time": {
                         "name": "Change time"
                     }

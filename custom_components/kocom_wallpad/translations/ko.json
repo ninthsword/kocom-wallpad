@@ -106,6 +106,24 @@
                     "reported_target_temperature": {
                         "name": "단말기가 보고한 희망온도"
                     },
+                    "target_hold": {
+                        "name": "희망온도 표시 유지",
+                        "state": {
+                            "pending": "난방 시작 확인 대기",
+                            "confirmed": "난방 시작 확인됨"
+                        }
+                    },
+                    "target_hold_until": {
+                        "name": "희망온도 표시 유지 기한"
+                    },
+                    "target_hold_end": {
+                        "name": "희망온도 표시 유지 종료 사유",
+                        "state": {
+                            "adopted": "단말기에서 희망온도 채택",
+                            "expired": "유지 시간 만료",
+                            "superseded": "다른 설정 또는 명령으로 종료"
+                        }
+                    },
                     "change_time": {
                         "name": "변경 시각"
                     }

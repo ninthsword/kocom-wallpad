@@ -758,7 +758,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
                     self._command_exchange(room)
                     await self._advance()
                     self._assert_result(later)
-                await self._advance(4.01 if case == "expired" else 3.2)
+                await self._advance(8.5 if case == "expired" else 3.2)
                 possible_reverts = self.stats.possible_reverts
                 self._feed(_frame(room, previous), self._wallpad_ack(room, previous))
                 self.assertEqual(0, self.stats.command_reverts)
