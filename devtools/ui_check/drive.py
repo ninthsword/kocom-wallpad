@@ -223,11 +223,16 @@ def select_boiler_source(
     expect(trigger).to_be_visible()
     keyboard_reach(page, trigger)
     trigger.click()
+    combo = picker.locator("ha-picker-combo-box")
+    expect(combo).to_have_count(1)
     name, entity_id = source
     option = page.get_by_text(name, exact=True).filter(visible=True)
     see(option, entity_id, "boiler entity picker")
     option.first.click()
     expect(picker).to_contain_text(name)
+    # The phone layout opens a modal bottom sheet; keyboard focus stays trapped
+    # in it until its closing animation removes the combo box.
+    expect(combo).to_have_count(0, timeout=WAIT_MS)
 
 
 def assert_boiler_sources(flow: Locator) -> None:
@@ -271,9 +276,16 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         see(action, "재구성", "reconfigure menu")
         # Native dropdowns keep their own active item; navigate that item
         # instead of sending Enter directly to an unfocused menu locator.
+        # Each key waits for the menu to settle; an early key can leave the
+        # active item elsewhere when Enter lands (observed: 다시 로드 activated).
+        focused = "element => element.matches(':focus-within')"
         for _ in range(20):
-            if action.evaluate("element => element.matches(':focus-within')"):
-                break
+            page.wait_for_timeout(150)
+            if action.evaluate(focused):
+                page.wait_for_timeout(150)
+                if action.evaluate(focused):
+                    break
+                continue
             page.keyboard.press("ArrowDown")
         else:
             raise StepError("reconfigure menu: keyboard could not reach 재구성")
