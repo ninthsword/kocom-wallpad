@@ -49,6 +49,19 @@ http:
 frontend:
 config:
 recorder:
+template:
+  - sensor:
+      - name: 검증 보일러 전력
+        unique_id: kocom_preview_boiler_power
+        default_entity_id: sensor.kocom_preview_boiler_power
+        device_class: power
+        unit_of_measurement: W
+        state: "{{{{ 10 }}}}"
+    binary_sensor:
+      - name: 검증 보일러 난방
+        unique_id: kocom_preview_boiler_heating
+        default_entity_id: binary_sensor.kocom_preview_boiler_heating
+        state: "{{{{ false }}}}"
 """
 # A record's header line in HA's console format (homeassistant/bootstrap.py):
 # "%(asctime)s.%(msecs)03d %(levelname)s (%(threadName)s) [%(name)s] %(message)s", datefmt

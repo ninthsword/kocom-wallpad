@@ -27,6 +27,15 @@ CURRENT_TEMPERATURE = re.compile(r"현재 온도: ?20 ?°C")
 ENTITY_COUNT = 19
 LISTED_ENTITIES = ("엘리베이터 0-0", "움직임 감지기(현관) 0-0", "환기 0-0", "환기 CO2 0-0", "에어컨 2-0", "일괄소등 255-0")
 CUTOFF_OPTION = "조명 명령 후 일괄소등 해제 추가 송신"
+ACK_WAIT = "단말기 확인 응답 대기"
+REPORT_WAIT = "단말기 상태 보고 대기"
+BOILER_OPTION = "난방 희망온도 표시 유지"
+BOILER_POWER = "보일러 순간 소비 전력"
+BOILER_HEATING = "보일러 난방 상태"
+BOILER_ERROR = "이 항목에 맞는 센서 엔티티를 선택하세요."
+PREVIEW_POWER = ("검증 보일러 전력", "sensor.kocom_preview_boiler_power")
+PREVIEW_HEATING = ("검증 보일러 난방", "binary_sensor.kocom_preview_boiler_heating")
+ACK_WAIT_ERROR = "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요."
 PORT_ERROR = "TCP 포트는 1부터 65535 사이의 값으로 입력하세요."
 SEARCH = "공기질"
 UNRELATED_ROW = "난방 1-0"  # visible in the entity list until the search filters it out
@@ -205,8 +214,35 @@ def settings_captures(page: Page, shots: Shots, desktop: str, phone: str) -> Non
     page.set_viewport_size(DESKTOP)
 
 
+def select_boiler_source(
+    page: Page, flow: Locator, label: str, source: tuple[str, str]
+) -> None:
+    """Select a real fixture entity through Home Assistant's entity picker."""
+    picker = flow.locator("ha-entity-picker").filter(has_text=label)
+    trigger = picker.locator("ha-picker-field button").first
+    expect(trigger).to_be_visible()
+    keyboard_reach(page, trigger)
+    trigger.click()
+    combo = picker.locator("ha-picker-combo-box")
+    expect(combo).to_have_count(1)
+    name, entity_id = source
+    option = page.get_by_text(name, exact=True).filter(visible=True)
+    see(option, entity_id, "boiler entity picker")
+    option.first.click()
+    expect(picker).to_contain_text(name)
+    # The phone layout opens a modal bottom sheet; keyboard focus stays trapped
+    # in it until its closing animation removes the combo box.
+    expect(combo).to_have_count(0, timeout=WAIT_MS)
+
+
+def assert_boiler_sources(flow: Locator) -> None:
+    for label, (name, _) in ((BOILER_POWER, PREVIEW_POWER), (BOILER_HEATING, PREVIEW_HEATING)):
+        picker = flow.locator("ha-entity-picker").filter(has_text=label)
+        expect(picker).to_contain_text(name)
+
+
 def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
-    """Save, reopen and cancel the native one-checkbox flow at both sizes."""
+    """Validate, save and cancel changes to the native settings at both sizes."""
     page.goto(base + "/config/integrations/integration/kocom_wallpad")
     see_text(page, f"{len(DEVICES)}개 기기", "reconfigure integration")
     cutoff = page.evaluate("""async uniqueId => {
@@ -221,8 +257,17 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
     }""", f"2-255_0-0:{HOST}")
     cutoff_entity_id = cutoff["entity_id"]
     print("Settings availability target: " + json.dumps(cutoff, ensure_ascii=False))
+    page.wait_for_function("""ids => {
+        const states = document.querySelector('home-assistant').hass.states;
+        return ids.every(id => states[id] && !['unknown', 'unavailable'].includes(states[id].state));
+    }""", arg=[PREVIEW_POWER[1], PREVIEW_HEATING[1]], timeout=WAIT_MS)
+    flow = page.locator("dialog-data-entry-flow")
+    checkbox = flow.get_by_role("checkbox", name=CUTOFF_OPTION)
+    hold = flow.get_by_role("checkbox", name=BOILER_OPTION)
+    ack = flow.get_by_role("spinbutton", name=ACK_WAIT)
+    report = flow.get_by_role("spinbutton", name=REPORT_WAIT)
 
-    def open_settings() -> tuple[Locator, Locator]:
+    def open_settings(ack_value: str = "1", report_value: str = "5") -> tuple[Locator, Locator]:
         trigger = page.locator("ha-config-entry-row").get_by_role("button", name="메뉴", exact=True).first
         see(trigger, "메뉴", "reconfigure")
         trigger.focus()
@@ -231,20 +276,27 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         see(action, "재구성", "reconfigure menu")
         # Native dropdowns keep their own active item; navigate that item
         # instead of sending Enter directly to an unfocused menu locator.
+        # Each key waits for the menu to settle; an early key can leave the
+        # active item elsewhere when Enter lands (observed: 다시 로드 activated).
+        focused = "element => element.matches(':focus-within')"
         for _ in range(20):
-            if action.evaluate("element => element.matches(':focus-within')"):
-                break
+            page.wait_for_timeout(150)
+            if action.evaluate(focused):
+                page.wait_for_timeout(150)
+                if action.evaluate(focused):
+                    break
+                continue
             page.keyboard.press("ArrowDown")
         else:
             raise StepError("reconfigure menu: keyboard could not reach 재구성")
         page.keyboard.press("Enter")
-        checkbox = page.get_by_role("checkbox", name=CUTOFF_OPTION)
         see(checkbox, CUTOFF_OPTION, "reconfigure")
         dialog = page.get_by_role("dialog").filter(visible=True).last
         contained_focus(dialog, "entry")
-        flow = page.locator("dialog-data-entry-flow")
-        expect(flow.get_by_role("textbox")).to_have_count(0)
-        expect(flow.get_by_role("spinbutton")).to_have_count(0)
+        expect(flow.locator("ha-entity-picker")).to_have_count(3)
+        expect(flow.get_by_role("spinbutton")).to_have_count(2)
+        kept(ack, ack_value, ACK_WAIT, "reconfigure")
+        kept(report, report_value, REPORT_WAIT, "reconfigure")
         # Native modal navigation may reach an outside-document boundary;
         # the next real key must return to the modal, never its webpage background.
         for key in ("Tab", "Shift+Tab"):
@@ -260,14 +312,23 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
                 contained_focus(dialog, f"{key} return")
         keyboard_reach(page, checkbox)
         contained_focus(dialog, "checkbox keyboard target")
+        page.keyboard.press("Tab")
+        expect(ack).to_be_focused()
+        contained_focus(dialog, "acknowledgement wait keyboard target")
+        page.keyboard.press("Tab")
+        expect(report).to_be_focused()
+        contained_focus(dialog, "report wait keyboard target")
+        keyboard_reach(page, checkbox, reverse=True)
         return dialog, trigger
 
-    def save(dialog: Locator) -> None:
-        flow = page.locator("dialog-data-entry-flow")
+    def submit(dialog: Locator) -> None:
         button = flow.get_by_role("button", name=re.compile("^(확인|제출)$"))
         keyboard_reach(page, button)
         contained_focus(dialog, "submit Enter activation")
         button.press("Enter")
+
+    def save(dialog: Locator) -> None:
+        submit(dialog)
         # Wait for the response before inspecting a possible native success page.
         expect(flow.get_by_role("checkbox", name=CUTOFF_OPTION)).not_to_be_visible(timeout=WAIT_MS)
         finish = flow.get_by_role("button", name=re.compile("^(완료|닫기)$")).filter(visible=True)
@@ -284,24 +345,75 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         }""", cutoff_entity_id)
         print("Settings availability after reload: " + json.dumps(state, ensure_ascii=False))
 
-    # Initial setup saved off. Save on, reopen, capture and cancel a local toggle.
+    # Validate the default form, save new settings, and restore the defaults at each size.
     for viewport in (DESKTOP, PHONE):
         page.set_viewport_size(viewport)
         dialog, _trigger = open_settings()
-        checkbox = page.get_by_role("checkbox", name=CUTOFF_OPTION)
+        width = viewport["width"]
         expect(checkbox).not_to_be_checked()
+        expect(hold).not_to_be_checked()
+        shots.take(page, f"17-reconfigure-form-{width}")
         expect(checkbox).to_be_focused()
         contained_focus(dialog, "checkbox Space activation")
         checkbox.press("Space")
         expect(checkbox).to_be_checked()
-        save(dialog)
-        dialog, trigger = open_settings()
+        ack.fill("0.4")
+        report.fill("6.5")
+        submit(dialog)
+        error = flow.get_by_text(ACK_WAIT_ERROR, exact=True)
+        see(error, ACK_WAIT_ERROR, "reconfigure with 0.4 s")
+        # The native form renders a field's error as an alert directly above that field.
+        adjacent = error.filter(visible=True).first.evaluate("""(alert, field) => {
+            const up = node => node.parentElement || node.getRootNode().host || null;
+            const chain = node => { const nodes = []; for (; node; node = up(node)) nodes.push(node); return nodes; };
+            const fieldChain = chain(field);
+            const alertChain = chain(alert);
+            const common = alertChain.find(node => fieldChain.includes(node));
+            const alertTop = alertChain[alertChain.indexOf(common) - 1];
+            const fieldTop = fieldChain[fieldChain.indexOf(common) - 1];
+            const alertBox = alert.getBoundingClientRect(), fieldBox = field.getBoundingClientRect();
+            return Boolean(alertTop && fieldTop && alertTop.nextElementSibling === fieldTop
+                && alertBox.bottom <= fieldBox.top);
+        }""", ack.element_handle())
+        if not adjacent:
+            raise StepError("reconfigure: the range error is not directly above the acknowledgement wait")
+        kept(ack, "0.4", ACK_WAIT, "reconfigure after the range error")
+        kept(report, "6.5", REPORT_WAIT, "reconfigure after the range error")
         expect(checkbox).to_be_checked()
-        shots.take(page, "17-reconfigure-on-1440" if viewport == DESKTOP else "17-reconfigure-on-390")
+        shots.take(page, f"17-reconfigure-error-{width}")
+        ack.fill("1.5")
+        keyboard_reach(page, hold)
+        hold.press("Space")
+        expect(hold).to_be_checked()
+        # Opting out keeps valid selections for the next visit. Clear them
+        # through the native controls to exercise recovery at each viewport.
+        for label, (name, _) in ((BOILER_POWER, PREVIEW_POWER), (BOILER_HEATING, PREVIEW_HEATING)):
+            picker = flow.locator("ha-entity-picker").filter(has_text=label)
+            clear = picker.locator("ha-icon-button.clear button")
+            if clear.count():
+                clear.click()
+                expect(picker).not_to_contain_text(name)
+        submit(dialog)
+        see(flow.get_by_text(BOILER_ERROR, exact=True).first, BOILER_ERROR, "boiler source error")
+        shots.take(page, f"17-boiler-source-error-{width}")
+        select_boiler_source(page, flow, BOILER_POWER, PREVIEW_POWER)
+        select_boiler_source(page, flow, BOILER_HEATING, PREVIEW_HEATING)
+        assert_boiler_sources(flow)
+        save(dialog)
+        dialog, trigger = open_settings("1.5", "6.5")
+        expect(checkbox).to_be_checked()
+        expect(hold).to_be_checked()
+        assert_boiler_sources(flow)
+        shots.take(page, f"17-reconfigure-on-{width}")
+        hold.scroll_into_view_if_needed()
+        shots.take(page, f"17-boiler-saved-{width}")
+        keyboard_reach(page, checkbox, reverse=True)
         expect(checkbox).to_be_focused()
         contained_focus(dialog, "checkbox Space activation before cancel")
         checkbox.press("Space")
         expect(checkbox).not_to_be_checked()
+        ack.fill("2")
+        report.fill("7")
         page.keyboard.press("Escape")
         # Core protects dirty forms from accidental Escape dismissal.
         expect(dialog).to_be_visible()
@@ -312,21 +424,27 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         close.press("Enter")
         expect(dialog).not_to_be_visible()
         expect(trigger).to_be_focused()
-        dialog, trigger = open_settings()
+        dialog, trigger = open_settings("1.5", "6.5")
         expect(checkbox).to_be_checked()  # Closing discarded the unsaved local change.
         page.keyboard.press("Escape")
         expect(dialog).not_to_be_visible()
         expect(trigger).to_be_focused()
-        dialog, _trigger = open_settings()
+        dialog, _trigger = open_settings("1.5", "6.5")
         expect(checkbox).to_be_checked()
         expect(checkbox).to_be_focused()
         contained_focus(dialog, "checkbox Space activation")
         checkbox.press("Space")
         expect(checkbox).not_to_be_checked()
+        keyboard_reach(page, hold)
+        hold.press("Space")
+        expect(hold).not_to_be_checked()
+        ack.fill("1")
+        report.fill("5")
         save(dialog)
         dialog, trigger = open_settings()
         expect(checkbox).not_to_be_checked()
-        shots.take(page, "18-reconfigure-off-1440" if viewport == DESKTOP else "18-reconfigure-off-390")
+        expect(hold).not_to_be_checked()
+        shots.take(page, f"18-reconfigure-off-{width}")
         page.keyboard.press("Escape")
         expect(dialog).not_to_be_visible()
         expect(trigger).to_be_focused()
@@ -390,6 +508,18 @@ def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
     keyboard_reach(page, checkbox, reverse=True)
     checkbox.press("Space")
     expect(checkbox).not_to_be_checked()
+    flow = page.locator("dialog-data-entry-flow")
+    hold = flow.get_by_role("checkbox", name=BOILER_OPTION)
+    expect(hold).not_to_be_checked()
+    keyboard_reach(page, hold)
+    hold.press("Space")
+    expect(hold).to_be_checked()
+    page.get_by_role("button", name=re.compile("^(확인|제출)$")).click()
+    see(flow.get_by_text(BOILER_ERROR, exact=True).first, BOILER_ERROR, "setup boiler source error")
+    settings_captures(page, shots, "05-flow-boiler-error-1440", "05-flow-boiler-error-390")
+    keyboard_reach(page, hold)
+    hold.press("Space")
+    expect(hold).not_to_be_checked()
     settings_captures(page, shots, "05-flow-user", "05-flow-user-390")
     page.get_by_role("button", name=re.compile("^(확인|제출)$")).click()
 

@@ -7,32 +7,64 @@
                 "data": {
                     "host": "호스트",
                     "port": "포트",
-                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신"
+                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
+                    "boiler_target_hold": "난방 희망온도 표시 유지",
+                    "boiler_power": "보일러 순간 소비 전력",
+                    "boiler_heating": "보일러 난방 상태",
+                    "boiler_heating_state": "난방 중 상태값",
+                    "boiler_dhw": "보일러 온수 사용 상태"
                 },
                 "data_description": {
                     "host": "시리얼 통신인 경우 호스트에 입력하고 포트는 무시하세요.",
-                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다."
+                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
+                    "boiler_target_hold": "보일러 센서로 난방 시작을 확인하는 동안 Home Assistant의 희망온도 표시를 최대 60초 유지합니다. 기본값은 꺼짐입니다.",
+                    "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
+                    "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
+                    "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
+                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다."
                 }
             },
             "reconfigure": {
-                "description": "조명 명령 뒤의 추가 송신 여부를 변경하세요.",
+                "description": "통신 및 난방 표시 설정을 변경하세요.",
                 "data": {
-                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신"
+                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
+                    "ack_wait": "단말기 확인 응답 대기",
+                    "report_wait": "단말기 상태 보고 대기",
+                    "boiler_target_hold": "난방 희망온도 표시 유지",
+                    "boiler_power": "보일러 순간 소비 전력",
+                    "boiler_heating": "보일러 난방 상태",
+                    "boiler_heating_state": "난방 중 상태값",
+                    "boiler_dhw": "보일러 온수 사용 상태"
                 },
                 "data_description": {
-                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다."
+                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
+                    "ack_wait": "난방 요청을 보낸 뒤 단말기의 확인 응답을 기다리는 시간입니다. 0.5초부터 3초까지 설정할 수 있으며 기본값은 1초입니다.",
+                    "report_wait": "확인 응답을 받은 난방 명령이나 조회의 상태 보고를 송신 시점부터 기다리는 시간입니다. 2초부터 10초까지 설정할 수 있으며 기본값은 5초입니다.",
+                    "boiler_target_hold": "보일러 센서로 난방 시작을 확인하는 동안 Home Assistant의 희망온도 표시를 최대 60초 유지합니다. 기본값은 꺼짐입니다.",
+                    "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
+                    "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
+                    "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
+                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다."
                 }
             }
         },
         "abort": {
             "single_instance_allowed": "단일 구성만 허용됩니다.",
-            "reconfigure_successful": "추가 송신 설정을 저장했습니다."
+            "reconfigure_successful": "설정을 저장했습니다."
         },
         "error": {
             "invalid_host": "호스트 또는 시리얼 장치 경로를 입력하세요.",
             "invalid_port": "TCP 포트는 1부터 65535 사이의 값으로 입력하세요.",
             "cannot_connect": "연결할 수 없습니다.",
-            "invalid_cutoff_release": "추가 송신 여부를 켜짐 또는 꺼짐으로 선택하세요."
+            "invalid_cutoff_release": "추가 송신 여부를 켜짐 또는 꺼짐으로 선택하세요.",
+            "invalid_ack_wait": "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요.",
+            "invalid_report_wait": "상태 보고 대기 시간은 2초부터 10초 사이로 입력하세요.",
+            "report_wait_shorter_than_ack_wait": "상태 보고 대기 시간은 확인 응답 대기 시간과 같거나 길어야 합니다.",
+            "invalid_boiler_target_hold": "희망온도 표시 유지 여부를 켜짐 또는 꺼짐으로 선택하세요.",
+            "invalid_boiler_source": "이 항목에 맞는 센서 엔티티를 선택하세요.",
+            "duplicate_boiler_source": "각 항목에서 서로 다른 엔티티를 선택하세요.",
+            "invalid_boiler_heating_state": "센서가 난방 중에 보고하는 유효한 상태값을 입력하세요.",
+            "boiler_dhw_required": "상태 센서를 사용하려면 온수 사용을 감지하는 이진 센서가 필요합니다."
         }
     },
     "entity": {
@@ -69,6 +101,27 @@
                             "wallpad": "월패드",
                             "device": "단말기",
                             "unknown": "알 수 없음"
+                        }
+                    },
+                    "reported_target_temperature": {
+                        "name": "단말기가 보고한 희망온도"
+                    },
+                    "target_hold": {
+                        "name": "희망온도 표시 유지",
+                        "state": {
+                            "pending": "난방 시작 확인 대기",
+                            "confirmed": "난방 시작 확인됨"
+                        }
+                    },
+                    "target_hold_until": {
+                        "name": "희망온도 표시 유지 기한"
+                    },
+                    "target_hold_end": {
+                        "name": "희망온도 표시 유지 종료 사유",
+                        "state": {
+                            "adopted": "단말기에서 희망온도 채택",
+                            "expired": "유지 시간 만료",
+                            "superseded": "다른 설정 또는 명령으로 종료"
                         }
                     },
                     "change_time": {

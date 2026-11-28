@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from enum import IntEnum
 
 from homeassistant.const import Platform
@@ -24,6 +25,13 @@ PACKET_SUFFIX = bytes([0x0D, 0x0D])
 PACKET_LEN = 21
 
 CONF_CUTOFF_RELEASE_AFTER_LIGHT = "cutoff_release_after_light"
+CONF_ACK_WAIT = "ack_wait"
+CONF_REPORT_WAIT = "report_wait"
+CONF_BOILER_TARGET_HOLD = "boiler_target_hold"
+CONF_BOILER_POWER = "boiler_power"
+CONF_BOILER_HEATING = "boiler_heating"
+CONF_BOILER_HEATING_STATE = "boiler_heating_state"
+CONF_BOILER_DHW = "boiler_dhw"
 
 DEFAULT_TCP_PORT = 8899
 RECV_POLL_SEC = 0.05  # 50ms polling
@@ -31,6 +39,13 @@ IDLE_GAP_SEC = 0.20   # 보내기 전 라인 유휴로 보고 싶은 최소 간�
 SEND_RETRY_MAX = 3
 SEND_RETRY_GAP = 0.15
 CMD_CONFIRM_TIMEOUT = 1.0  # 보낸 뒤 상태 확인을 기다리는 최대 시간
+DEFAULT_ACK_WAIT_SEC = 1.0
+DEFAULT_REPORT_WAIT_SEC = 5.0
+ACK_WAIT_RANGE = (0.5, 3.0)
+REPORT_WAIT_RANGE = (2.0, 10.0)
+REQUEST_GAP_AFTER_REPORT_SEC = 1.0
+BUS_HOLD_SEC = 0.6
+REVERT_WATCH_SEC = 4.0
 TRANSPORT_SEND_TIMEOUT = 5.0
 TRANSPORT_CLOSE_TIMEOUT = 2.0
 BOOTSTRAP_REQUERY_INTERVAL = 60.0  # Seconds between re-asks of a thermostat still unknown in a session
@@ -38,6 +53,32 @@ THERMOSTAT_REFRESH_INTERVAL = 120.0  # Seconds between confirmed-room freshness 
 THERMOSTAT_STALE_AFTER = 120.0  # Accepted live primary report age before a refresh
 CHANGE_SOURCE_WINDOW_SEC = 2.0  # Frames this long before a thermostat report decide its change source
 EVENT_THERMOSTAT_CHANGED = f"{DOMAIN}_thermostat_changed"
+
+
+def thermostat_wait_value(value: object, bounds: tuple[float, float]) -> float | None:
+    """Return a finite numeric wait within its bounds."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and bounds[0] <= value <= bounds[1]:
+        return float(value)
+    return None
+
+
+def thermostat_waits(data: object) -> tuple[float, float, set[str]]:
+    """Read effective waits and identify stored fields that need repair."""
+    if not isinstance(data, Mapping):
+        return DEFAULT_ACK_WAIT_SEC, DEFAULT_REPORT_WAIT_SEC, set()
+    ack = thermostat_wait_value(data.get(CONF_ACK_WAIT, DEFAULT_ACK_WAIT_SEC), ACK_WAIT_RANGE)
+    report = thermostat_wait_value(data.get(CONF_REPORT_WAIT, DEFAULT_REPORT_WAIT_SEC), REPORT_WAIT_RANGE)
+    malformed = set()
+    if ack is None:
+        ack = DEFAULT_ACK_WAIT_SEC
+        malformed.add(CONF_ACK_WAIT)
+    if report is None:
+        report = DEFAULT_REPORT_WAIT_SEC
+        malformed.add(CONF_REPORT_WAIT)
+    if report < ack:
+        return DEFAULT_ACK_WAIT_SEC, DEFAULT_REPORT_WAIT_SEC, {CONF_ACK_WAIT, CONF_REPORT_WAIT}
+    return ack, report, malformed
+
 
 class DeviceType(IntEnum):
     """Device types."""

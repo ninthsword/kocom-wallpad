@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import time
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.climate.const import (
@@ -21,6 +22,8 @@ from homeassistant.const import Platform, UnitOfTemperature
 from .const import (
     CHANGE_SOURCE_WINDOW_SEC,
     CMD_CONFIRM_TIMEOUT,
+    DEFAULT_ACK_WAIT_SEC,
+    DEFAULT_REPORT_WAIT_SEC,
     LOGGER,
     PACKET_LEN,
     PACKET_PREFIX,
@@ -39,6 +42,10 @@ from .models import (
 )
 
 Predicate = Callable[[DeviceState], bool]
+ThermostatSettings = tuple[HVACMode, str, float]
+ThermostatFrameKind = Literal[
+    "report", "wallpad_ack", "thermostat_ack", "wallpad_query", "wallpad_command"
+]
 
 REV_DT_MAP = {v: k for k, v in DEVICE_TYPE_MAP.items()}
 REV_AC_HVAC_MAP = {v: k for k, v in AIRCONDITIONER_HVAC_MAP.items()}
@@ -98,6 +105,14 @@ class PacketFrame:
         return self.peer[1]
 
 
+@dataclass(slots=True)
+class _RevertCandidate:
+    payload: bytes
+    previous: ThermostatSettings
+    reported: ThermostatSettings
+    watch_until: float | None = None
+
+
 class KocomController:
     """Controller for Kocom Wallpad."""
 
@@ -110,16 +125,20 @@ class KocomController:
         # connection only: previous live settings, the latest command frame
         # (time, transmitted by the integration, its context) and the latest
         # status query time.  It only labels changes; it never sets state.
-        self._thermo_settings: dict[int, tuple[Any, Any, float]] = {}
+        self._thermo_settings: dict[int, ThermostatSettings] = {}
         self._thermo_commands: dict[int, tuple[float, bool, object | None]] = {}
+        self._thermo_transmissions: dict[int, tuple[float, bytes, object | None]] = {}
         self._thermo_queries: dict[int, float] = {}
+        self._thermo_attempts: defaultdict[int, deque[tuple[float, bytes]]] = defaultdict(deque)
+        # A different setting or a command supersedes the room's current candidate.
+        self._revert_candidates: dict[int, _RevertCandidate] = {}
         self._change_sequence = 0
         self._cutoff_release_echo: bytes | None = None
         # Home target per primary thermostat room: the target of its latest
         # live heat-mode report with preset none.  A pending restore (after a
         # wallpad exit from away) is (identity, exit setting), this connection only.
         self._home_targets: dict[int, float] = {}
-        self._pending_restores: dict[int, tuple[int, tuple[Any, Any, float]]] = {}
+        self._pending_restores: dict[int, tuple[int, ThermostatSettings]] = {}
         self._restore_sequence = 0
 
     @staticmethod
@@ -142,9 +161,71 @@ class KocomController:
         room, command = request
         now = time.monotonic()
         if command == 0x00:
-            self._thermo_commands[room] = (now, transmitted, context)
+            if transmitted:
+                self._recent_attempts(room, now).append((now, frame.payload[:3]))
+                self._thermo_transmissions[room] = (now, frame.raw, context)
+            elif (previous := self._thermo_transmissions.get(room)) is not None and frame.raw != previous[1]:
+                del self._thermo_transmissions[room]
+            self._note_command(room, now, transmitted, context)
+            if not transmitted and 0xBC <= frame.raw[3] <= 0xBF and not getattr(self.gateway, "_restore_mode", False):
+                self._notify_thermostat_frame("wallpad_command", frame)
         else:
             self._thermo_queries[room] = now
+            if not transmitted and not getattr(self.gateway, "_restore_mode", False):
+                self._notify_thermostat_frame("wallpad_query", frame)
+
+    def _note_command(self, room: int, now: float, transmitted: bool, context: object | None) -> None:
+        self._thermo_commands[room] = (now, transmitted, context)
+        if not getattr(self.gateway, "_restore_mode", False):
+            self._revert_candidates.pop(room, None)
+
+    def _recent_attempts(self, room: int, now: float) -> deque[tuple[float, bytes]]:
+        attempts = self._thermo_attempts[room]
+        window = max(CHANGE_SOURCE_WINDOW_SEC, getattr(self.gateway, "ack_wait", DEFAULT_ACK_WAIT_SEC))
+        while attempts and now - attempts[0][0] > window:
+            attempts.popleft()
+        return attempts
+
+    def _notify_thermostat_frame(
+        self, kind: ThermostatFrameKind, frame: PacketFrame
+    ) -> tuple[float, bool] | Literal[True] | None:
+        if (notify := getattr(self.gateway, "on_thermostat_frame", None)) is not None:
+            return notify(kind, frame)
+        return None
+
+    def _note_thermostat_ack(self, frame: PacketFrame) -> None:
+        matched_command_ack = self._notify_thermostat_frame("thermostat_ack", frame) is True
+        if frame.command == 0x00 and not matched_command_ack:
+            room = frame.dev_room
+            now = time.monotonic()
+            payload = frame.payload[:3]
+            if not any(attempt == payload for _, attempt in self._recent_attempts(room, now)):
+                self._thermo_transmissions.pop(room, None)
+                self._note_command(room, now, False, None)
+
+    def _note_report_for_revert(
+        self, frame: PacketFrame, previous: ThermostatSettings | None, settings: ThermostatSettings
+    ) -> None:
+        observation = self._notify_thermostat_frame("report", frame)
+        if not isinstance(observation, tuple):
+            return
+        now, new_pending = observation
+        room = frame.dev_room
+        candidate = self._revert_candidates.get(room)
+        if candidate is not None:
+            deadline = candidate.watch_until
+            if settings != candidate.reported or (deadline is not None and now >= deadline):
+                del self._revert_candidates[room]
+                if deadline is not None and now < deadline and settings == candidate.previous:
+                    self.gateway.on_possible_thermostat_revert(room, candidate.previous, candidate.reported)
+        if new_pending and previous is not None and previous != settings:
+            self._revert_candidates[room] = _RevertCandidate(frame.payload, previous, settings)
+
+    def watch_thermostat_revert(self, room: int, payload: bytes, deadline: float) -> None:
+        """Watch a changed report that expired without a matching wallpad acknowledgement."""
+        candidate = self._revert_candidates.get(room)
+        if candidate is not None and candidate.payload == payload and candidate.watch_until is None:
+            candidate.watch_until = deadline
 
     def note_transmitted(
         self, packet: bytes, context: object | None = None, *, cutoff_release: bool = False
@@ -157,10 +238,14 @@ class KocomController:
 
     def clear_change_record(self) -> None:
         """Forget previous live settings and frame windows (new connection)."""
+        self._rx_buf.clear()
         self._cutoff_release_echo = None
         self._thermo_settings.clear()
         self._thermo_commands.clear()
+        self._thermo_transmissions.clear()
         self._thermo_queries.clear()
+        self._thermo_attempts.clear()
+        self._revert_candidates.clear()
         self._pending_restores.clear()
 
     @staticmethod
@@ -195,8 +280,8 @@ class KocomController:
     def _note_home_setting(
         self,
         key: DeviceKey,
-        previous: tuple[Any, Any, float] | None,
-        settings: tuple[Any, Any, float],
+        previous: ThermostatSettings | None,
+        settings: ThermostatSettings,
         label: dict[str, Any] | None,
     ) -> None:
         """Update the home target from a live report, or start a restore after an exit."""
@@ -229,7 +314,7 @@ class KocomController:
             if value is not None:
                 self._home_targets[room] = value
 
-    def _change_label(self, room: int, settings: tuple[Any, Any, float]) -> dict[str, Any] | None:
+    def _change_label(self, room: int, settings: ThermostatSettings) -> dict[str, Any] | None:
         previous = self._thermo_settings.get(room)
         self._thermo_settings[room] = settings
         if previous is None or previous == settings:
@@ -246,6 +331,14 @@ class KocomController:
             source = "unknown"
         else:
             source = "device"
+        if (transmission := self._thermo_transmissions.get(room)) is not None:
+            sent_at, packet, sent_context = transmission
+            report_wait = getattr(self.gateway, "report_wait", DEFAULT_REPORT_WAIT_SEC)
+            if CHANGE_SOURCE_WINDOW_SEC < now - sent_at <= report_wait:
+                mode, preset, target = self._decode_thermostat_settings(packet[10:13])
+                if settings[:2] == (mode, preset) and (preset == PRESET_AWAY or settings[2] == target):
+                    source = "integration"
+                    context = sent_context
         changes: dict[str, dict[str, Any]] = {}
         old_mode, old_preset, old_target = previous
         new_mode, new_preset, new_target = settings
@@ -312,30 +405,39 @@ class KocomController:
         if packet == self._cutoff_release_echo:
             return
 
+        device_type = frame.dev_type
+        # A wallpad B-family request can be echoed as received data.
+        if (
+            device_type in (DeviceType.AIRCONDITIONER, DeviceType.VENTILATION, DeviceType.GASVALVE)
+            and frame.packet_type == 0x0B
+            and frame.src[0] == 0x01
+        ):
+            return
+
         dev_state = None
-        if frame.dev_type == DeviceType.LIGHT:
+        if device_type == DeviceType.LIGHT:
             if frame.dev_room == 0xFF:
                 dev_state = self._handle_cutoff_switch(frame)
             else:
                 dev_state = self._handle_switch(frame)
-        elif frame.dev_type == DeviceType.OUTLET:
+        elif device_type == DeviceType.OUTLET:
             dev_state = self._handle_switch(frame)
-        elif frame.dev_type == DeviceType.THERMOSTAT:
+        elif device_type == DeviceType.THERMOSTAT:
             dev_state = self._handle_thermostat(frame)
-        elif frame.dev_type == DeviceType.AIRCONDITIONER:
+        elif device_type == DeviceType.AIRCONDITIONER:
             dev_state = self._handle_airconditioner(frame)
-        elif frame.dev_type == DeviceType.VENTILATION:
+        elif device_type == DeviceType.VENTILATION:
             dev_state = self._handle_ventilation(frame)
-        elif frame.dev_type == DeviceType.GASVALVE:
+        elif device_type == DeviceType.GASVALVE:
             dev_state = self._handle_gasvalve(frame)
-        elif frame.dev_type == DeviceType.ELEVATOR:
+        elif device_type == DeviceType.ELEVATOR:
             dev_state = self._handle_elevator(frame)
-        elif frame.dev_type == DeviceType.MOTION:
+        elif device_type == DeviceType.MOTION:
             dev_state = self._handle_motion(frame)
-        elif frame.dev_type == DeviceType.AIRQUALITY:
+        elif device_type == DeviceType.AIRQUALITY:
             dev_state = self._handle_airquality(frame)
         else:
-            LOGGER.debug("처리할 수 없는 기기 유형입니다: %s (raw=%s)", frame.dev_type.name, frame.raw.hex())
+            LOGGER.debug("처리할 수 없는 기기 유형입니다: %s (raw=%s)", device_type.name, frame.raw.hex())
             return
 
         if not dev_state:
@@ -387,38 +489,49 @@ class KocomController:
                 states.append(dev)
             return states
 
+    @staticmethod
+    def _decode_thermostat_settings(payload: bytes) -> ThermostatSettings:
+        mode = HVACMode.HEAT if payload[0] >> 4 == 0x01 else HVACMode.OFF
+        preset = PRESET_AWAY if payload[1] & 0x0F == 0x01 else PRESET_NONE
+        return mode, preset, float(payload[2])
+
     def _handle_thermostat(self, frame: PacketFrame) -> list[DeviceState] | None:
         states: list[DeviceState] = []
         # Received command and query frames only label a later change.
         self._note_request(frame, False, None)
         restore_mode = bool(getattr(self.gateway, "_restore_mode", False))
-        is_live_status = (
-            frame.packet_type == 0x0B
-            and frame.dest == b"\x01\x00"
+        from_thermostat = (
+            frame.dest == b"\x01\x00"
             and frame.src[0] == 0x36
             and 0x00 <= frame.src[1] <= 0xFE
-            and frame.command == 0x00
         )
-        is_restore_mirror = (
-            restore_mode
-            and frame.packet_type == 0x0D
+        is_live_status = from_thermostat and frame.packet_type == 0x0B and frame.command == 0x00
+        is_wallpad_ack = (
+            frame.packet_type == 0x0D
             and frame.dest[0] == 0x36
             and 0x00 <= frame.dest[1] <= 0xFE
             and frame.src == b"\x01\x00"
             and frame.command == 0x00
         )
+        if not restore_mode:
+            if is_wallpad_ack:
+                self._notify_thermostat_frame("wallpad_ack", frame)
+                candidate = self._revert_candidates.get(frame.dev_room)
+                if candidate is not None and candidate.payload == frame.payload:
+                    del self._revert_candidates[frame.dev_room]
+            elif from_thermostat and frame.packet_type == 0x0D and frame.command in (0x00, 0x3A):
+                self._note_thermostat_ack(frame)
         # A captured DC mirror may seed restored entity keys only while the
         # gateway is restoring. It is never live physical confirmation.
-        if is_live_status or is_restore_mirror:
+        if is_live_status or (restore_mode and is_wallpad_ack):
             key = DeviceKey(
                 device_type=frame.dev_type,
                 room_index=frame.dev_room,
                 device_index=0,
                 sub_type=SubType.NONE,
             )
-            havc_mode = HVACMode.HEAT if frame.payload[0] >> 4 == 0x01 else HVACMode.OFF
-            preset_mode = PRESET_AWAY if frame.payload[1] & 0x0F == 0x01 else PRESET_NONE
-            target_temp = float(frame.payload[2])
+            settings = self._decode_thermostat_settings(frame.payload)
+            hvac_mode, preset_mode, target_temp = settings
             current_temp = float(frame.payload[4])
             hot_temp = frame.payload[3]
             heat_temp = frame.payload[5]
@@ -436,15 +549,15 @@ class KocomController:
                 "temp_step": 1.0,
             }
             state = {
-                "hvac_mode": havc_mode,
+                "hvac_mode": hvac_mode,
                 "preset_mode": preset_mode,
                 "target_temp": target_temp,
                 "current_temp": current_temp,
             }
             dev = DeviceState(key=key, platform=Platform.CLIMATE, attribute=attribute, state=state)
             if is_live_status and not restore_mode:
-                settings = (havc_mode, preset_mode, target_temp)
                 previous = self._thermo_settings.get(frame.dev_room)
+                self._note_report_for_revert(frame, previous, settings)
                 label = self._change_label(frame.dev_room, settings)
                 if label is not None:
                     dev._change_label = label
@@ -608,7 +721,9 @@ class KocomController:
 
     def _handle_elevator(self, frame: PacketFrame) -> list[DeviceState]:
         if (
-            frame.raw[2:5] == b"\x30\xbc\x00"
+            frame.raw[2] == 0x30
+            and 0xBC <= frame.raw[3] <= 0xBF
+            and frame.raw[4] == 0x00
             and frame.dest == b"\x01\x00"
             and frame.src[0] == 0x44
             and frame.command == 0x01
@@ -763,13 +878,13 @@ class KocomController:
             peer = bytes((0x44, key.room_index))
             if (frame.dest, frame.src) not in ((b"\x01\x00", peer), (peer, b"\x01\x00")):
                 return False
-            if raw[3] == 0xBC:
+            if 0xBC <= raw[3] <= 0xBF:
                 return (
                     frame.dest == b"\x01\x00"
                     and frame.command == 0x00
                     and frame.payload[0] in (0x01, 0x02, 0x03)
                 )
-            return raw[3] == 0xDC and frame.payload[0] in (0x00, 0x01, 0x02)
+            return 0xDC <= raw[3] <= 0xDF and frame.payload[0] in (0x00, 0x01, 0x02)
 
         return self._match_key_and(key, reported), CMD_CONFIRM_TIMEOUT
 

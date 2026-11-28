@@ -50,6 +50,7 @@ def _install_homeassistant_shims() -> None:
     _set_attributes(const, Platform=Platform)
     _set_attributes(const, UnitOfTemperature=types.SimpleNamespace(CELSIUS="°C"))
     _set_attributes(const, ATTR_TEMPERATURE="temperature")
+    _set_attributes(const, ATTR_RESTORED="restored", ATTR_UNIT_OF_MEASUREMENT="unit_of_measurement")
     _set_attributes(const, CONF_HOST="host")
     _set_attributes(const, CONF_PORT="port")
     _set_attributes(const, EVENT_HOMEASSISTANT_STOP="stop")
@@ -57,7 +58,8 @@ def _install_homeassistant_shims() -> None:
 
     core = _module("homeassistant.core")
     _set_attributes(core, HomeAssistant=object)
-    _set_attributes(core, Event=object)
+    _set_attributes(core, Event=object, EventStateChangedData=dict, State=object)
+    _set_attributes(core, valid_entity_id=lambda value: value.count(".") == 1 and all(value.split(".")))
     _set_attributes(core, callback=lambda function: function)
 
     class _Context:
@@ -161,6 +163,8 @@ def _install_homeassistant_shims() -> None:
     dispatcher = _module("homeassistant.helpers.dispatcher")
     _set_attributes(dispatcher, async_dispatcher_send=lambda *args, **kwargs: None)
     _set_attributes(dispatcher, async_dispatcher_connect=lambda *_args, **_kwargs: lambda: None)
+    event = _module("homeassistant.helpers.event")
+    _set_attributes(event, async_track_state_change_event=lambda *_args, **_kwargs: lambda: None)
     entity_platform = _module("homeassistant.helpers.entity_platform")
     _set_attributes(entity_platform, AddEntitiesCallback=object)
     exceptions = _module("homeassistant.exceptions")
@@ -453,6 +457,8 @@ _REPORTS = {
     "ac_off": "aa5530bc000100390200000001001b1800005c0d0d",
     "vent_on": "aa5530bc0001004800001102800007230200f40d0d",
     "vent_off": "aa5530bc00010048000000010000060000003c0d0d",
+    # Synthetic D-family gas status with the device address first.
+    "gas_closed": "aa5530dc002c0101000200000000000000003c0d0d",
     "elevator_down": "aa5530bc0001004400000182000000000000b40d0d",
     "elevator_arrival": "aa5530bc0001004400000331320000000000970d0d",
     "motion_on": "aa5530bc0001006000040000000000000000510d0d",
@@ -460,6 +466,16 @@ _REPORTS = {
     "airquality_status": "aa5530bc00010098010023110258012c19328c0d0d",
     "airquality_query": "aa5530bc00010098013a050003200000001e060d0d",
 }
+
+
+_CONTROL_ECHO_CASES = (
+    (DeviceKey(DeviceType.AIRCONDITIONER, 2, 0, SubType.NONE),
+     "set_hvac", {"hvac_mode": "cool"}, "ac_on"),
+    (DeviceKey(DeviceType.VENTILATION, 0, 0, SubType.NONE),
+     "set_preset", {"preset_mode": "auto"}, "vent_on"),
+    (DeviceKey(DeviceType.GASVALVE, 1, 0, SubType.NONE),
+     "turn_off", {}, "gas_closed"),
+)
 
 
 def _light_report(room: int, values: bytes) -> bytes:
@@ -700,6 +716,16 @@ class ProtocolFixtureTests(unittest.TestCase):
     def assert_device(self, state, device_type, room, subtype, platform):
         self.assertEqual(DeviceKey(device_type, room, 0, subtype), state.key)
         self.assertEqual(platform, state.platform)
+
+    def test_control_requests_do_not_publish_device_reports(self):
+        for key, action, kwargs, _ in _CONTROL_ECHO_CASES:
+            with self.subTest(device_type=key.device_type):
+                packet, _, _ = self.controller.generate_command(key, action, **kwargs)
+                self.states.clear()
+                self.controller._device_storage.clear()
+                self.controller.feed(packet)
+                self.assertEqual({}, self.controller._device_storage)
+                self.assertEqual([], self.states)
 
     def test_cutoff_report_has_separate_readonly_identity(self):
         states = self.report("cutoff_on")
@@ -982,6 +1008,19 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.gateway.is_device_state_confirmed(self.key))
         self.assertTrue(self.gateway.is_device_available(self.key))
 
+    async def test_saved_control_echo_does_not_restore_state(self):
+        self.key, action, kwargs, report_name = _CONTROL_ECHO_CASES[0]
+        self.entity_id = "climate.air_conditioner_2"
+        self.packet, _, _ = self.gateway.controller.generate_command(self.key, action, **kwargs)
+        store = types.SimpleNamespace(async_get_stored_state=Mock(return_value=self.stored_state))
+        await self._restore(store)
+        self.assertIsNone(self.gateway.registry.get(self.key))
+        self.assertFalse(self.gateway.is_device_state_confirmed(self.key))
+
+        self.packet = bytes.fromhex(_REPORTS[report_name])
+        await self._restore(store)
+        self._assert_restored()
+
     async def test_legacy_store_restores_identical_packet_and_device_storage(self):
         await self._restore(types.SimpleNamespace(
             last_states={self.entity_id: self.stored_state}
@@ -1063,10 +1102,11 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         assert isinstance(connection, _FakeConnection)
         self.connection: _FakeConnection = connection
         # kw-boot-1: the bootstrap now waits for each room's live report and
-        # re-asks unanswered rooms; patched delays keep these tests fast and
+        # re-asks unanswered rooms; short delays keep these tests fast and
         # the hour-long re-ask interval keeps them to the first round.
+        self.gateway.ack_wait = 0.001
+        self.gateway.report_wait = 0.002
         for name, value in (
-            ("CMD_CONFIRM_TIMEOUT", 0.001),
             ("SEND_RETRY_GAP", 0.001),
             ("BOOTSTRAP_REQUERY_INTERVAL", 3600.0),
         ):
@@ -1275,6 +1315,30 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual([], self.gateway._pendings)
 
+    async def test_control_echo_waits_for_compatible_device_report(self):
+        sent = asyncio.Event()
+        self.connection.on_send = lambda _packet: sent.set()
+        self.gateway._task_sender = asyncio.create_task(self.gateway._sender_loop())
+        for key, action, kwargs, report_name in _CONTROL_ECHO_CASES:
+            with self.subTest(device_type=key.device_type):
+                sent.clear()
+                task = asyncio.create_task(self.gateway.async_send_action(key, action, **kwargs))
+                await asyncio.wait_for(sent.wait(), 0.5)
+                self.assertEqual(1, len(self.gateway._pendings))
+                waiter = self.gateway._pendings[0]
+                self.gateway.controller.feed(self.connection.sent[-1])
+                self.assertFalse(waiter.future.done())
+                self.assertFalse(self.gateway.is_device_state_confirmed(key))
+                self.assertIsNone(self.gateway.registry.get(key))
+
+                report = bytes.fromhex(_REPORTS[report_name])
+                self.gateway.controller.feed(report)
+                self.assertTrue(await asyncio.wait_for(task, 0.5))
+                self.assertTrue(self.gateway.is_device_state_confirmed(key))
+                state = self.gateway.registry.get(key)
+                assert state is not None
+                self.assertEqual(report, state._packet)
+
     async def test_timeout_cleans_waiter_and_returns_failure(self):
         self.gateway.controller.generate_command = lambda *_args, **_kwargs: (b"x", lambda _dev: False, 0.001)
         old_retry = gateway_module.SEND_RETRY_MAX
@@ -1465,7 +1529,13 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [bytes.fromhex("aa5530bc00360001003a00000000000000005d0d0d"),
              bytes.fromhex("aa5530bc00360101003a00000000000000005e0d0d"),
-             bytes.fromhex("aa5530bc00360201003a00000000000000005f0d0d")] * 3,
+             bytes.fromhex("aa5530bc00360201003a00000000000000005f0d0d"),
+             bytes.fromhex("aa5530bd00360001003a00000000000000005e0d0d"),
+             bytes.fromhex("aa5530bd00360101003a00000000000000005f0d0d"),
+             bytes.fromhex("aa5530bd00360201003a0000000000000000600d0d"),
+             bytes.fromhex("aa5530be00360001003a00000000000000005f0d0d"),
+             bytes.fromhex("aa5530be00360101003a0000000000000000600d0d"),
+             bytes.fromhex("aa5530be00360201003a0000000000000000610d0d")],
             self.connection.sent,
         )
 
@@ -1702,7 +1772,9 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_thermostat_command_is_not_held_by_bootstrap_answer_wait(self):
         silent, commanded = self._restore_thermostats(1, 2)
-        confirm_wait = 0.5
+        ack_wait, report_wait = 0.05, 0.5
+        self.gateway.ack_wait = ack_wait
+        self.gateway.report_wait = report_wait
         sent_at: list[float] = []
         loop = asyncio.get_running_loop()
 
@@ -1714,25 +1786,25 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         self.connection.on_send = on_send
         self.gateway._task_sender = asyncio.create_task(self.gateway._sender_loop())
 
-        with patch.object(gateway_module, "CMD_CONFIRM_TIMEOUT", confirm_wait):
-            self.gateway._sync_connection_availability()
-            await self._wait_for_sent(1)
-            self.assertEqual((1, 0x3A), (self.connection.sent[0][6], self.connection.sent[0][9]))
-            self.assertTrue(await asyncio.wait_for(
-                self.gateway.async_send_action(
-                    commanded.key, "set_temperature", target_temp=23
-                ),
-                timeout=confirm_wait / 2,
-            ))
-            # The room-1 answer wait is still running when the command went out.
-            self.assertFalse(self.gateway._task_bootstrap_queries is None)
-            self.assertEqual(2, len(self.connection.sent))
-            self.assertLess(sent_at[1] - sent_at[0], confirm_wait)
-            self.assertNotEqual(0x3A, self.connection.sent[1][9])
+        self.gateway._sync_connection_availability()
+        await self._wait_for_sent(1)
+        self.assertEqual((1, 0x3A), (self.connection.sent[0][6], self.connection.sent[0][9]))
+        self.assertTrue(await asyncio.wait_for(
+            self.gateway.async_send_action(
+                commanded.key, "set_temperature", target_temp=23
+            ),
+            timeout=report_wait / 2,
+        ))
+        # The room-1 answer wait is still running when the command went out.
+        self.assertFalse(self.gateway._task_bootstrap_queries is None)
+        self.assertEqual(2, len(self.connection.sent))
+        self.assertGreaterEqual(sent_at[1] - sent_at[0], ack_wait)
+        self.assertLess(sent_at[1] - sent_at[0], report_wait)
+        self.assertNotEqual(0x3A, self.connection.sent[1][9])
 
-            # Room 2 reported through the command answer, so it is never queried.
-            await self._wait_for_sent(4)
-            await self._settle()
+        # Room 2 reported through the command answer, so it is never queried.
+        await self._wait_for_sent(4)
+        await self._settle()
         self.assertEqual([1, 2, 1, 1], [packet[6] for packet in self.connection.sent])
         self.assertTrue(self.gateway.is_device_available(commanded.key))
         self.assertFalse(self.gateway.is_device_state_confirmed(silent.key))
@@ -2774,9 +2846,9 @@ class CutoffReleaseTests(unittest.IsolatedAsyncioTestCase):
                     self.gateway._stopping = True
                 elif change == "cancel":
                     caller.cancel()
-                # Advance only the budget clock; avoid a real one-second busy loop.
-                clock_start = asyncio.get_running_loop().time() + 2.0
-                with patch.object(asyncio.get_running_loop(), "time", side_effect=itertools.count(clock_start, 2)):
+                # Advance the clock past the cutoff admission budget.
+                clock_start = asyncio.get_running_loop().time() + 7.0
+                with patch.object(asyncio.get_running_loop(), "time", return_value=clock_start):
                     resume.set()
                     if change == "cancel":
                         with self.assertRaises(asyncio.CancelledError):
@@ -3516,6 +3588,24 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.registry._states.clear()
         self.gateway.controller.feed(self.request)
         self.assertEqual({}, self.gateway.registry._states)
+
+    async def test_elevator_retry_filters_its_echo_and_accepts_a_retransmitted_ack(self):
+        self.start()
+        ack = bytearray(self.arrival)
+        ack[3], ack[9], ack[10] = 0xDD, 1, 0
+        ack[18] = sum(ack[2:18]) % 256
+
+        def reply(packet: bytes) -> None:
+            self.gateway.controller.feed(packet)
+            self.assertFalse(self.gateway.is_device_state_confirmed(self.key))
+            if packet[3] == 0xBD:
+                self.gateway.controller.feed(bytes(ack))
+
+        self.connection.on_send = reply
+        self.assertTrue(await self.gateway.async_send_action(self.key, "turn_on"))
+        self.assertEqual([0xBC, 0xBD], [packet[3] for packet in self.connection.sent])
+        self.assertEqual(self.request[4:18], self.connection.sent[1][4:18])
+        self.assertEqual(self.request[18] + 1, self.connection.sent[1][18])
 
     async def test_fresh_arrival_confirms_call_while_switch_remains_off(self):
         self.gateway.controller.feed(self.arrival)
