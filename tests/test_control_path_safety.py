@@ -624,7 +624,7 @@ class ThermostatCommandTargetTests(unittest.TestCase):
         self.report(_HEAT, _AWAY, 10)
         self.assertEqual(_room_command(0x11, 0x00, 22), self.frame("set_preset", preset_mode="none"))
         self.assertEqual(_room_command(0x11, 0x00, 22), self.frame("set_hvac", hvac_mode="heat"))
-        self.assertEqual(_room_command(0x00, 0x00, 22), self.frame("set_hvac", hvac_mode="off"))
+        self.assertEqual(_room_command(0x01, 0x00, 22), self.frame("set_hvac", hvac_mode="off"))
         self.assertEqual(
             self.frame("set_temperature", target_temp=22.0),
             self.frame("set_preset", preset_mode="none"),
@@ -635,14 +635,14 @@ class ThermostatCommandTargetTests(unittest.TestCase):
         self.assertIsNone(self.home())
         self.assertEqual(_room_command(0x11, 0x00, 10), self.frame("set_preset", preset_mode="none"))
         self.assertEqual(_room_command(0x11, 0x00, 10), self.frame("set_hvac", hvac_mode="heat"))
-        self.assertEqual(_room_command(0x00, 0x00, 10), self.frame("set_hvac", hvac_mode="off"))
+        self.assertEqual(_room_command(0x01, 0x00, 10), self.frame("set_hvac", hvac_mode="off"))
 
     def test_preset_none_and_hvac_frames_at_home_carry_the_live_target(self) -> None:
         self.controller.restore_home_target(1, 22.0)
         self.report(_OFF, _NONE, 23)
         self.assertEqual(_room_command(0x11, 0x00, 23), self.frame("set_preset", preset_mode="none"))
         self.assertEqual(_room_command(0x11, 0x00, 23), self.frame("set_hvac", hvac_mode="heat"))
-        self.assertEqual(_room_command(0x00, 0x00, 23), self.frame("set_hvac", hvac_mode="off"))
+        self.assertEqual(_room_command(0x01, 0x00, 23), self.frame("set_hvac", hvac_mode="off"))
 
     def test_set_preset_away_frame_is_the_base_frame(self) -> None:
         self.report(_HEAT, _NONE, 22)
@@ -656,7 +656,7 @@ class ThermostatCommandTargetTests(unittest.TestCase):
         self.report(_HEAT, _NONE, 0)
         self.assertEqual(22.0, self.home())
         self.assertEqual(_room_command(0x11, 0x00, 22), self.frame("set_preset", preset_mode="none"))
-        self.assertEqual(_room_command(0x00, 0x00, 22), self.frame("set_hvac", hvac_mode="off"))
+        self.assertEqual(_room_command(0x01, 0x00, 22), self.frame("set_hvac", hvac_mode="off"))
 
     def test_commands_are_refused_without_a_live_confirmed_state(self) -> None:
         cases = (
