@@ -619,6 +619,13 @@ class ThermostatCommandTargetTests(unittest.TestCase):
         self.controller.restore_home_target(1, 30.0)
         self.assertEqual(20.0, self.home())
 
+    def test_off_command_byte_decodes_as_off(self) -> None:
+        # Off is sent as 0x01 (issue #21); only the high nibble selects heat.
+        for data0, mode in ((0x01, "off"), (0x00, "off"), (0x11, "heat")):
+            with self.subTest(data0=data0):
+                settings = KocomController._decode_thermostat_settings(bytes((data0, 0x00, 21)))
+                self.assertEqual((mode, "none", 21.0), settings)
+
     def test_preset_none_and_hvac_frames_while_away_with_a_home_target(self) -> None:
         self.report(_HEAT, _NONE, 22)
         self.report(_HEAT, _AWAY, 10)
