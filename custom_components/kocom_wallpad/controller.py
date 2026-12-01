@@ -1048,7 +1048,7 @@ class KocomController:
     def _generate_thermostat(self, key: DeviceKey, action: str, data: bytearray, **kwargs: Any) -> bytearray:
         if action == "set_hvac":
             hm = kwargs["hvac_mode"]
-            data[0] = 0x11 if hm == HVACMode.HEAT else 0x00
+            data[0] = 0x11 if hm == HVACMode.HEAT else 0x01
             data[1] = 0x00
             data[2] = self._preset_none_target(key)
         elif action == "set_preset":
