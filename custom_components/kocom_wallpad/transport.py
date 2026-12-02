@@ -56,7 +56,7 @@ class AsyncConnection:
             self._reader = None
             self._writer = None
             raise
-        except (OSError, RuntimeError, ValueError) as e:
+        except (OSError, RuntimeError, ValueError, serialx.SerialException) as e:
             LOGGER.warning("연결을 열지 못했습니다: %r", e)
             self._connected = False
             self._reader = None
@@ -76,7 +76,7 @@ class AsyncConnection:
         try:
             writer.close()
             await asyncio.wait_for(writer.wait_closed(), timeout=TRANSPORT_CLOSE_TIMEOUT)
-        except (OSError, RuntimeError, TimeoutError) as err:
+        except (OSError, RuntimeError, TimeoutError, serialx.SerialException) as err:
             LOGGER.debug("연결 종료를 완료하지 못했습니다: %r", err)
 
     def _is_connected(self) -> bool:
@@ -105,16 +105,20 @@ class AsyncConnection:
                 self._connected = False
                 try:
                     writer.close()
+                except serialx.SerialException as err:
+                    LOGGER.debug("연결 종료를 완료하지 못했습니다: %r", err)
                 except (OSError, RuntimeError, TimeoutError):
                     pass
             raise
-        except (OSError, RuntimeError, TimeoutError) as e:
+        except (OSError, RuntimeError, TimeoutError, serialx.SerialException) as e:
             LOGGER.warning("송신에 실패했습니다: %r", e)
             if self._writer is writer:
                 self._writer = None
                 self._reader = None
                 self._connected = False
             await self._close_writer(writer)
+            if isinstance(e, serialx.SerialException):
+                raise OSError(str(e)) from e
             raise
 
     async def recv(self, nbytes: int, timeout: float = 0.05) -> bytes:
@@ -124,7 +128,7 @@ class AsyncConnection:
             chunk = await asyncio.wait_for(self._reader.read(nbytes), timeout=timeout)
         except asyncio.TimeoutError:
             return b""
-        except (OSError, RuntimeError) as e:
+        except (OSError, RuntimeError, serialx.SerialException) as e:
             LOGGER.warning("수신에 실패했습니다: %r", e)
             await self.close()
             return b""

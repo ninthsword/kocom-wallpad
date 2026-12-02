@@ -14,6 +14,7 @@ from homeassistant.components.climate.const import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, Platform, UnitOfTemperature
 from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoredExtraData
@@ -295,6 +296,13 @@ class KocomClimate(KocomBaseEntity, ClimateEntity):
         )
 
     async def async_set_temperature(self, **kwargs) -> None:
+        if self._device.key.device_type == DeviceType.THERMOSTAT:
+            hvac_mode = kwargs.get("hvac_mode", HVACMode.HEAT)
+            if hvac_mode == HVACMode.OFF:
+                await self.async_set_hvac_mode(HVACMode.OFF)
+                return
+            if hvac_mode != HVACMode.HEAT:
+                raise HomeAssistantError(f"난방에서 지원하지 않는 모드입니다: {hvac_mode}")
         args = {"target_temp": float(kwargs[ATTR_TEMPERATURE])}
         await self._async_send_or_raise(
             "희망온도 설정", "set_temperature", context=self._send_context(), **args
