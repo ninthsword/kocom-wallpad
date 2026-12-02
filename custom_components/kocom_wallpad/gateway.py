@@ -62,6 +62,11 @@ from .controller import (
 )
 from .models import DeviceKey, DeviceState
 from .transport import AsyncConnection
+from .virtual_gasvalve import VirtualGasValve, virtual_gasvalve_settings
+
+# A dedicated queue item kind for the virtual gas valve's one-shot state report.
+_VIRTUAL_GASVALVE_REPORT = "virtual_gasvalve_report"
+_VIRTUAL_GASVALVE_KEY = DeviceKey(DeviceType.GASVALVE, 0, 0, SubType.NONE)
 
 
 def _sequence_packet(packet: bytes, previous: bytes | None) -> bytes:
@@ -331,6 +336,12 @@ class KocomGateway:
         self._boiler_freshness_timer: asyncio.TimerHandle | None = None
         self._target_holds: dict[int, _TargetHold] = {}
         self._target_hold_ends: dict[int, _TargetHoldEnd] = {}
+        self.virtual_gasvalve: VirtualGasValve | None = None
+        virtual_settings, virtual_problem = virtual_gasvalve_settings(getattr(entry, "data", None))
+        if virtual_settings is not None:
+            self.virtual_gasvalve = VirtualGasValve(self, virtual_settings)
+        elif virtual_problem is not None:
+            LOGGER.warning("가스밸브 가상 단말기를 사용하지 않습니다: %s", virtual_problem)
 
     async def async_start(self) -> None:
         self._stopping = False
@@ -340,6 +351,8 @@ class KocomGateway:
         self._last_tx_monotonic = self.conn.idle_since()
         self._task_reader = asyncio.create_task(self._read_loop())
         self._task_sender = asyncio.create_task(self._sender_loop())
+        if self.virtual_gasvalve is not None:
+            self.virtual_gasvalve.start()
         self._sync_connection_availability()
         self._task_freshness_queries = asyncio.create_task(self._async_freshness_queries())
         if self._boiler_sources is not None:
@@ -349,6 +362,8 @@ class KocomGateway:
 
     async def async_stop(self, event: Event | None = None) -> None:
         self._stopping = True
+        if self.virtual_gasvalve is not None:
+            await self.virtual_gasvalve.async_stop()
         if self._boiler_unsubscribe is not None:
             self._boiler_unsubscribe()
             self._boiler_unsubscribe = None
@@ -1034,6 +1049,47 @@ class KocomGateway:
             query_intent="after_command",
         ))
 
+    def queue_virtual_gasvalve_report(self) -> None:
+        """Queue one stateless report item; the sender reads the valve state when it writes."""
+        virtual = self.virtual_gasvalve
+        if virtual is None or not virtual.active or self._stopping or not self.conn._is_connected():
+            return
+        self._tx_queue.put_nowait(_CmdItem(
+            key=_VIRTUAL_GASVALVE_KEY,
+            action=_VIRTUAL_GASVALVE_REPORT,
+            kwargs={},
+            connection_generation=self._connection_generation,
+        ))
+
+    async def _async_send_virtual_gasvalve_report(self, item: _CmdItem) -> bool:
+        """Write one report after normal bus admission; no confirmation wait, no retry."""
+        virtual = self.virtual_gasvalve
+
+        def eligible() -> bool:
+            return (
+                virtual is not None
+                and virtual.active
+                and not item.future.done()
+                and not self._stopping
+                and self.conn._is_connected()
+                and item.connection_generation == self._connection_generation
+            )
+
+        if virtual is None or not await self._async_wait_to_write(
+            eligible, request_label="가스밸브 가상 단말기 보고", strict_deadline=True
+        ):
+            return False
+        packet = virtual.take_report()
+        if packet is None:
+            return True
+        try:
+            await self.conn.send(packet)
+        except (OSError, RuntimeError, TimeoutError) as err:
+            LOGGER.warning("가스밸브 가상 단말기 상태 보고를 송신하지 못했습니다: %s", err)
+            return False
+        self._last_tx_monotonic = asyncio.get_running_loop().time()
+        return True
+
     def queue_thermostat_restore(self, key: DeviceKey, target: float, restore: int) -> None:
         """Queue one restore set_temperature without awaiting its result."""
         # With heating deselected, skip restore queueing as well as bootstrap
@@ -1142,6 +1198,8 @@ class KocomGateway:
         self._resolve_pending(False)
         self._clear_thermostat_bus()
         self.controller.clear_change_record()
+        if self.virtual_gasvalve is not None:
+            self.virtual_gasvalve.connection_changed()
         if self._connection_available and not connected:
             # A new socket session must receive a fresh physical report before
             # any restored or previously-live entity is considered available.
@@ -1151,6 +1209,7 @@ class KocomGateway:
         self._connection_available = connected
         if connected:
             self._schedule_bootstrap_queries()
+            self.queue_virtual_gasvalve_report()
         for platform_states in self.registry.by_platform.values():
             for dev in platform_states.values():
                 async_dispatcher_send(
@@ -1529,9 +1588,13 @@ class KocomGateway:
         return (2.0 if query else 1.0) + self.report_wait
 
     async def _async_wait_to_write(
-        self, eligible: Callable[[], bool], *, request_label: str, query: bool = False
+        self, eligible: Callable[[], bool], *, request_label: str, query: bool = False,
+        strict_deadline: bool = False,
     ) -> bool:
-        """Wait for write admission within one budget, including any query gap."""
+        """Wait for write admission within one budget, including any query gap.
+
+        With strict_deadline, idle admission is granted only before the deadline.
+        """
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         deadline = started_at + self._write_budget(query)
@@ -1552,7 +1615,7 @@ class KocomGateway:
                 blocking_reason = "단말기 보고 대기"
             elif query and last_activity is not None and now < last_activity + const.REQUEST_GAP_AFTER_REPORT_SEC:
                 blocking_reason = "조회 간격 대기"
-            elif self.is_idle():
+            elif (not strict_deadline or now < deadline) and self.is_idle():
                 return True
             else:
                 blocking_reason = "버스 유휴 시간 부족"
@@ -1856,6 +1919,11 @@ class KocomGateway:
                 waiter: _PendingWaiter | None = None
                 try:
                     if item is None or item.future.done():
+                        continue
+                    if item.action == _VIRTUAL_GASVALVE_REPORT:
+                        success = await self._async_send_virtual_gasvalve_report(item)
+                        if not item.future.done():
+                            item.future.set_result(success)
                         continue
                     if not self._is_device_selected(item.key.device_type):
                         item.future.set_result(False)

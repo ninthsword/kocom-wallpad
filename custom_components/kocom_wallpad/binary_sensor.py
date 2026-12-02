@@ -11,13 +11,15 @@ from homeassistant.components.binary_sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, VIRTUAL_GASVALVE
 from .entity_base import KocomBaseEntity
 from .gateway import KocomGateway
 from .models import DeviceState
+from .virtual_gasvalve import VirtualGasValve
 
 
 async def async_setup_entry(
@@ -47,6 +49,8 @@ async def async_setup_entry(
         )
     )
     async_add_binary_sensor()
+    if gateway.virtual_gasvalve is not None:
+        async_add_entities([KocomVirtualGasValve(gateway, gateway.virtual_gasvalve)])
     
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.
@@ -71,4 +75,43 @@ class KocomBinarySensor(KocomBaseEntity, BinarySensorEntity):  # pyright: ignore
     # HA declares a cached descriptor; retain dynamic property semantics.
     def extra_state_attributes(self) -> dict[str, Any] | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         return self._device.attribute.get("extra_state", None)
-    
+
+
+class KocomVirtualGasValve(BinarySensorEntity):
+    """The virtual gas valve's state inferred from its two switches (on = open)."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_name = None
+    _attr_device_class = BinarySensorDeviceClass.OPENING
+
+    def __init__(self, gateway: KocomGateway, valve: VirtualGasValve) -> None:
+        """Initialize the host-scoped virtual device and entity."""
+        self._valve = valve
+        identity = f"{VIRTUAL_GASVALVE}:{gateway.host}"
+        self._attr_unique_id = identity
+        info = DeviceInfo(
+            identifiers={(DOMAIN, identity)},
+            manufacturer="KOCOM",
+            model="가스밸브 가상 단말기",
+            name="가스밸브 가상 단말기",
+        )
+        if gateway.device_registry_id is not None:
+            info["via_device_id"] = gateway.device_registry_id
+        self._attr_device_info = info
+        self._refresh()
+
+    @callback
+    def _refresh(self) -> None:
+        state = self._valve.state
+        self._attr_available = state is not None
+        self._attr_is_on = state
+
+    @callback
+    def _handle_change(self) -> None:
+        self._refresh()
+        self.async_write_ha_state()
+
+    async def async_added_to_hass(self) -> None:
+        self._refresh()
+        self.async_on_remove(self._valve.add_listener(self._handle_change))
