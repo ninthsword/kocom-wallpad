@@ -24,6 +24,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT))
 
 import check  # noqa: E402
+import drive  # noqa: E402
 import wallpad  # noqa: E402
 
 from custom_components.kocom_wallpad.controller import KocomController  # noqa: E402
@@ -389,6 +390,9 @@ class WallpadTest(unittest.TestCase):
         self.assertIn(("LIGHTCUTOFF", 255, "NONE"), keys)
         self.assertIn(("THERMOSTAT", 1, "NONE"), keys)
         self.assertIn(("AIRQUALITY", 1, "CO2"), keys)
+        entities = {state.key.unique_id: state.platform.value for state in gateway.states}
+        self.assertEqual("fan", entities.get(drive.VENTILATION_KEY))
+        self.assertEqual("climate", entities.get(drive.LIVING_THERMOSTAT_KEY))
 
     def test_serves_frames_and_records_what_it_receives(self) -> None:
         server = wallpad.Wallpad()

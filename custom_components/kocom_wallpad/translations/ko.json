@@ -7,6 +7,7 @@
                 "data": {
                     "host": "호스트",
                     "port": "포트",
+                    "connected_devices": "연결된 장치",
                     "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
                     "boiler_target_hold": "난방 희망온도 표시 유지",
                     "boiler_power": "보일러 순간 소비 전력",
@@ -16,6 +17,7 @@
                 },
                 "data_description": {
                     "host": "시리얼 통신인 경우 호스트에 입력하고 포트는 무시하세요.",
+                    "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
                     "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
                     "boiler_target_hold": "보일러 센서로 난방 시작을 확인하는 동안 Home Assistant의 희망온도 표시를 최대 60초 유지합니다. 기본값은 꺼짐입니다.",
                     "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
@@ -25,8 +27,9 @@
                 }
             },
             "reconfigure": {
-                "description": "통신 및 난방 표시 설정을 변경하세요.",
+                "description": "연결된 장치, 통신 및 난방 표시 설정을 변경하세요.",
                 "data": {
+                    "connected_devices": "연결된 장치",
                     "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
                     "ack_wait": "단말기 확인 응답 대기",
                     "report_wait": "단말기 상태 보고 대기",
@@ -37,6 +40,7 @@
                     "boiler_dhw": "보일러 온수 사용 상태"
                 },
                 "data_description": {
+                    "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
                     "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
                     "ack_wait": "난방 요청을 보낸 뒤 단말기의 확인 응답을 기다리는 시간입니다. 0.5초부터 3초까지 설정할 수 있으며 기본값은 1초입니다.",
                     "report_wait": "확인 응답을 받은 난방 명령이나 조회의 상태 보고를 송신 시점부터 기다리는 시간입니다. 2초부터 10초까지 설정할 수 있으며 기본값은 5초입니다.",
@@ -56,6 +60,7 @@
             "invalid_host": "호스트 또는 시리얼 장치 경로를 입력하세요.",
             "invalid_port": "TCP 포트는 1부터 65535 사이의 값으로 입력하세요.",
             "cannot_connect": "연결할 수 없습니다.",
+            "no_connected_devices": "연결된 장치를 하나 이상 선택하세요.",
             "invalid_cutoff_release": "추가 송신 여부를 켜짐 또는 꺼짐으로 선택하세요.",
             "invalid_ack_wait": "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요.",
             "invalid_report_wait": "상태 보고 대기 시간은 2초부터 10초 사이로 입력하세요.",
@@ -65,6 +70,21 @@
             "duplicate_boiler_source": "각 항목에서 서로 다른 엔티티를 선택하세요.",
             "invalid_boiler_heating_state": "센서가 난방 중에 보고하는 유효한 상태값을 입력하세요.",
             "boiler_dhw_required": "상태 센서를 사용하려면 온수 사용을 감지하는 이진 센서가 필요합니다."
+        }
+    },
+    "selector": {
+        "connected_devices": {
+            "options": {
+                "light": "조명",
+                "outlet": "콘센트",
+                "thermostat": "난방",
+                "airconditioner": "에어컨",
+                "ventilation": "환기",
+                "gasvalve": "가스밸브",
+                "elevator": "엘리베이터",
+                "motion": "현관 움직임 감지기",
+                "airquality": "공기질 센서"
+            }
         }
     },
     "entity": {

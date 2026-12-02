@@ -15,6 +15,7 @@ from playwright.sync_api import (
     expect,
     sync_playwright,
 )
+from wallpad import RESEND
 
 USER, PASSWORD = "verifier", "synthetic-pass-123"
 HOST = "127.0.0.1"
@@ -26,6 +27,12 @@ THERMOSTAT_ENTITIES = ("난방 0-0", "난방 1-0", "보일러 오류코드 0-0",
 CURRENT_TEMPERATURE = re.compile(r"현재 온도: ?20 ?°C")
 ENTITY_COUNT = 19
 LISTED_ENTITIES = ("엘리베이터 0-0", "움직임 감지기(현관) 0-0", "환기 0-0", "환기 CO2 0-0", "에어컨 2-0", "일괄소등 255-0")
+CONNECTED_DEVICES = "연결된 장치"
+DEVICE_LABELS = ("조명", "콘센트", "난방", "에어컨", "환기", "가스밸브", "엘리베이터", "현관 움직임 감지기", "공기질 센서")
+CONNECTED_DEVICE_LABEL = re.compile(r"^\s*" + re.escape(CONNECTED_DEVICES))
+NO_CONNECTED_DEVICES = "연결된 장치를 하나 이상 선택하세요."
+VENTILATION_KEY = "7-0_0-0"
+LIVING_THERMOSTAT_KEY = "5-0_0-0"
 CUTOFF_OPTION = "조명 명령 후 일괄소등 해제 추가 송신"
 ACK_WAIT = "단말기 확인 응답 대기"
 REPORT_WAIT = "단말기 상태 보고 대기"
@@ -214,6 +221,45 @@ def settings_captures(page: Page, shots: Shots, desktop: str, phone: str) -> Non
     page.set_viewport_size(DESKTOP)
 
 
+def connected_device_field(flow: Locator, *, ventilation: bool = True) -> Locator:
+    # The frontend renders a list-mode label as a bare text node before the checkboxes
+    # (ha-selector-select), so the label is read from the field's own text, not an element.
+    field = flow.locator("ha-selector-select").filter(has_text=CONNECTED_DEVICE_LABEL)
+    see(field, CONNECTED_DEVICES, "connected devices")
+    expect(field).to_have_count(1)
+    expect(field).to_have_text(CONNECTED_DEVICE_LABEL)
+    # Each option label is the light-DOM text of its ha-checkbox, not a separate element.
+    expect(field.locator("ha-checkbox").filter(visible=True)).to_have_text(DEVICE_LABELS)
+    checkboxes = field.get_by_role("checkbox")
+    expect(checkboxes).to_have_count(len(DEVICE_LABELS))
+    for index, label in enumerate(DEVICE_LABELS):
+        expect(checkboxes.nth(index)).to_have_accessible_name(label)
+        expect(checkboxes.nth(index)).to_be_checked(checked=ventilation or label != "환기")
+    return field
+
+
+def show_connected_device_choices(field: Locator) -> None:
+    # The label is the field's first line, so the field's top edge in view shows the label.
+    field.evaluate("element => element.scrollIntoView({block: 'start'})")
+    if not field.evaluate("element => { const top = element.getBoundingClientRect().top;"
+                          " return top >= 0 && top < window.innerHeight; }"):
+        raise StepError(f"connected devices: '{CONNECTED_DEVICES}' not in the viewport")
+    expect(field.get_by_role("checkbox").last).to_be_in_viewport()
+
+
+def fixture_entity_ids(page: Page, *keys: str) -> list[str]:
+    return page.evaluate("""async uniqueIds => {
+        const hass = document.querySelector('home-assistant').hass;
+        const entries = await hass.callWS({type: 'config/entity_registry/list'});
+        return uniqueIds.map(uniqueId => {
+            const matches = entries.filter(entry => entry.platform === 'kocom_wallpad'
+                && entry.unique_id === uniqueId);
+            if (matches.length !== 1) throw new Error(`Expected one synthetic registry row for ${uniqueId}`);
+            return matches[0].entity_id;
+        });
+    }""", [f"{key}:{HOST}" for key in keys])
+
+
 def select_boiler_source(
     page: Page, flow: Locator, label: str, source: tuple[str, str]
 ) -> None:
@@ -267,7 +313,9 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
     ack = flow.get_by_role("spinbutton", name=ACK_WAIT)
     report = flow.get_by_role("spinbutton", name=REPORT_WAIT)
 
-    def open_settings(ack_value: str = "1", report_value: str = "5") -> tuple[Locator, Locator]:
+    def open_settings(
+        ack_value: str = "1", report_value: str = "5", *, ventilation: bool = True,
+    ) -> tuple[Locator, Locator]:
         trigger = page.locator("ha-config-entry-row").get_by_role("button", name="메뉴", exact=True).first
         see(trigger, "메뉴", "reconfigure")
         trigger.focus()
@@ -291,6 +339,12 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
             raise StepError("reconfigure menu: keyboard could not reach 재구성")
         page.keyboard.press("Enter")
         see(checkbox, CUTOFF_OPTION, "reconfigure")
+        field = connected_device_field(flow, ventilation=ventilation)
+        if not field.evaluate(
+            "(field, cutoff) => field.getBoundingClientRect().top < cutoff.getBoundingClientRect().top",
+            checkbox.element_handle(),
+        ):
+            raise StepError("reconfigure: connected devices should be the first field")
         dialog = page.get_by_role("dialog").filter(visible=True).last
         contained_focus(dialog, "entry")
         expect(flow.locator("ha-entity-picker")).to_have_count(3)
@@ -352,6 +406,7 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         width = viewport["width"]
         expect(checkbox).not_to_be_checked()
         expect(hold).not_to_be_checked()
+        show_connected_device_choices(connected_device_field(flow))
         shots.take(page, f"17-reconfigure-form-{width}")
         expect(checkbox).to_be_focused()
         contained_focus(dialog, "checkbox Space activation")
@@ -450,6 +505,49 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         expect(trigger).to_be_focused()
     page.set_viewport_size(DESKTOP)
 
+    dialog, _trigger = open_settings()
+    boxes = connected_device_field(flow).get_by_role("checkbox")
+    # The checkbox's check icon intercepts pointer clicks, so options toggle by keyboard.
+    for box in boxes.all():
+        box.press("Space")
+        expect(box).not_to_be_checked()
+    submit(dialog)
+    see(flow.get_by_text(NO_CONNECTED_DEVICES, exact=True), NO_CONNECTED_DEVICES, "empty device selection")
+    for box in boxes.all():
+        expect(box).not_to_be_checked()
+    flow.get_by_role("button", name="닫기", exact=True).click()
+    expect(dialog).not_to_be_visible()
+
+    fan_id, thermostat_id = fixture_entity_ids(page, VENTILATION_KEY, LIVING_THERMOSTAT_KEY)
+    before = page.evaluate("id => document.querySelector('home-assistant').hass.states[id].last_changed", thermostat_id)
+    dialog, _trigger = open_settings()
+    ventilation_index = DEVICE_LABELS.index("환기")
+    connected_device_field(flow).get_by_role("checkbox").nth(ventilation_index).press("Space")
+    save(dialog)
+    dialog, _trigger = open_settings(ventilation=False)
+    page.wait_for_function("""([id, before]) => {
+        const state = document.querySelector('home-assistant').hass.states[id];
+        return state && !['unknown', 'unavailable'].includes(state.state) && state.last_changed !== before;
+    }""", arg=[thermostat_id, before], timeout=WAIT_MS)
+    # Wait for the next complete fixture burst after seeing a live thermostat on the new gateway.
+    page.wait_for_timeout(RESEND * 1000)
+    assert fixture_entity_ids(page, VENTILATION_KEY, LIVING_THERMOSTAT_KEY) == [fan_id, thermostat_id]
+    assert page.evaluate("""([fanId, thermostatId]) => {
+        const states = document.querySelector('home-assistant').hass.states;
+        const fan = states[fanId], thermostat = states[thermostatId];
+        return thermostat && !['unknown', 'unavailable'].includes(thermostat.state)
+            && (!fan || (fan.state === 'unavailable' && fan.attributes.restored === true));
+    }""", [fan_id, thermostat_id]), "reconfigure: the retained ventilation row is still provided or the control is not live"
+    field = connected_device_field(flow, ventilation=False)
+    show_connected_device_choices(field)
+    shots.take(page, "19-reconfigure-ventilation-off-1440")
+    field.get_by_role("checkbox").nth(ventilation_index).press("Space")
+    save(dialog)
+    page.wait_for_function(
+        "id => document.querySelector('home-assistant').hass.states[id]?.state === 'on'",
+        arg=fan_id, timeout=WAIT_MS,
+    )
+
 
 def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
     page.goto(base + "/")
@@ -488,6 +586,16 @@ def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
     # loses focus (observed in a failed run), so the host is filled before the description is read.
     host.fill(HOST)
     see_text(page, "시리얼 통신인 경우 호스트에 입력하고 포트는 무시하세요.", screen)
+    flow = page.locator("dialog-data-entry-flow")
+    for viewport in (DESKTOP, PHONE):
+        page.set_viewport_size(viewport)
+        field = connected_device_field(flow)
+        port.focus()
+        for device_box in field.get_by_role("checkbox").all():
+            keyboard_reach(page, device_box)
+        show_connected_device_choices(field)
+        shots.take(page, f"04-setup-connected-devices-{viewport['width']}")
+    page.set_viewport_size(DESKTOP)
     checkbox = page.get_by_role("checkbox", name=CUTOFF_OPTION)
     see(checkbox, CUTOFF_OPTION, screen)
     expect(checkbox).not_to_be_checked()
@@ -508,7 +616,6 @@ def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
     keyboard_reach(page, checkbox, reverse=True)
     checkbox.press("Space")
     expect(checkbox).not_to_be_checked()
-    flow = page.locator("dialog-data-entry-flow")
     hold = flow.get_by_role("checkbox", name=BOILER_OPTION)
     expect(hold).not_to_be_checked()
     keyboard_reach(page, hold)

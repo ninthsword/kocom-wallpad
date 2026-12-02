@@ -37,7 +37,7 @@ def _run_real_ha_tests():
         ConfigFlowContext,
     )
     from homeassistant.core import HomeAssistant
-    from homeassistant.data_entry_flow import AbortFlow, FlowResultType
+    from homeassistant.data_entry_flow import AbortFlow, FlowResultType, InvalidData
     from homeassistant.helpers import frame
 
     root = Path(__file__).resolve().parents[1]
@@ -61,6 +61,20 @@ def _run_real_ha_tests():
         CONF_BOILER_TARGET_HOLD, CONF_BOILER_POWER, CONF_BOILER_HEATING,
         CONF_BOILER_HEATING_STATE, CONF_BOILER_DHW,
     ]
+    connected_key = "connected_devices"
+    device_labels = {
+        "light": "조명", "outlet": "콘센트", "thermostat": "난방", "airconditioner": "에어컨",
+        "ventilation": "환기", "gasvalve": "가스밸브", "elevator": "엘리베이터",
+        "motion": "현관 움직임 감지기", "airquality": "공기질 센서",
+    }
+    device_kinds = list(device_labels)
+
+    def assert_device_selector(test, schema):
+        selector = schema.schema[connected_key]
+        test.assertEqual(
+            (device_kinds, True, "list", connected_key),
+            tuple(selector.config[key] for key in ("options", "multiple", "mode", "translation_key")),
+        )
 
     class RealConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         async def asyncSetUp(self):
@@ -97,7 +111,13 @@ def _run_real_ha_tests():
             schema = result.get("data_schema")
             assert schema is not None
             self.assertEqual(
-                {"host": "wallpad.example", "port": 8899, "cutoff_release_after_light": False},
+                ["host", "port", connected_key, CONF_CUTOFF_RELEASE_AFTER_LIGHT, *boiler_fields],
+                list(map(str, schema.schema)),
+            )
+            assert_device_selector(self, schema)
+            self.assertEqual(
+                {"host": "wallpad.example", "port": 8899, "cutoff_release_after_light": False,
+                 connected_key: device_kinds},
                 schema({"host": "wallpad.example"}),
             )
 
@@ -125,7 +145,7 @@ def _run_real_ha_tests():
             })
             self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
             self.assertEqual({
-                **initial, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False,
+                **initial, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False, connected_key: device_kinds,
                 CONF_BOILER_POWER: "sensor.boiler", CONF_BOILER_HEATING: "binary_sensor.heating",
                 CONF_BOILER_HEATING_STATE: "heating", CONF_BOILER_DHW: None,
             }, result.get("data"))
@@ -165,7 +185,7 @@ def _run_real_ha_tests():
                         for key in schema.schema
                     }
                     self.assertEqual({
-                        "host": host, "port": port, "cutoff_release_after_light": None,
+                        "host": host, "port": port, "cutoff_release_after_light": None, connected_key: None,
                         **dict.fromkeys(boiler_fields),
                     }, suggested)
 
@@ -181,7 +201,10 @@ def _run_real_ha_tests():
                     result = await self.flow.async_step_user({"host": host, "port": port})
                     self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
                     self.assertEqual(host, result.get("title"))
-                    self.assertEqual({"host": host, "port": expected_port, "cutoff_release_after_light": False}, result.get("data"))
+                    self.assertEqual({
+                        "host": host, "port": expected_port, "cutoff_release_after_light": False,
+                        connected_key: device_kinds,
+                    }, result.get("data"))
                     self.unique_id.assert_awaited_with(host)
                     self.assertEqual(host, self.flow.context.get("unique_id"))
 
@@ -221,6 +244,12 @@ def _run_real_ha_tests():
                     "invalid_ack_wait", "invalid_report_wait", "report_wait_shorter_than_ack_wait",
                 ):
                     self.assertTrue(config["error"][key])
+                self.assertEqual("연결된 장치를 하나 이상 선택하세요.", config["error"]["no_connected_devices"])
+                for step in ("user", "reconfigure"):
+                    field = config["step"][step]
+                    self.assertEqual("연결된 장치", field["data"][connected_key])
+                    self.assertIn("디밍 조명과 일괄소등", field["data_description"][connected_key])
+                self.assertEqual(device_labels, translation["selector"][connected_key]["options"])
                 reconfigure = config["step"]["reconfigure"]
                 self.assertEqual("단말기 확인 응답 대기", reconfigure["data"][CONF_ACK_WAIT])
                 self.assertEqual("단말기 상태 보고 대기", reconfigure["data"][CONF_REPORT_WAIT])
@@ -273,13 +302,18 @@ def _run_real_ha_tests():
         async def submit(self, form, data):
             return await self.hass.config_entries.flow.async_configure(form["flow_id"], data)
 
-        def assert_form(self, form, cutoff, ack, report):
+        def assert_form(self, form, cutoff, ack, report, devices=None):
             self.assertEqual(FlowResultType.FORM, form.get("type"))
             schema = form.get("data_schema")
             assert schema is not None
-            self.assertEqual([self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, *boiler_fields], list(map(str, schema.schema)))
             self.assertEqual(
-                {self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report,
+                [connected_key, self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, *boiler_fields],
+                list(map(str, schema.schema)),
+            )
+            assert_device_selector(self, schema)
+            self.assertEqual(
+                {connected_key: device_kinds if devices is None else devices,
+                 self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report,
                  CONF_BOILER_TARGET_HOLD: False, CONF_BOILER_HEATING_STATE: "heating"},
                 {str(key): key.description["suggested_value"] for key in schema.schema if key.description},
             )
@@ -291,6 +325,85 @@ def _run_real_ha_tests():
                 ))
                 self.assertIsNone(selector.config.get("min"))
                 self.assertIsNone(selector.config.get("max"))
+
+        async def test_managed_setup_requires_a_selection_and_saves_ordered_ids(self):
+            form = await self.manager.flow.async_init(DOMAIN, context=ConfigFlowContext(source="user"))
+            payload = {"host": "another-wallpad.example", "port": 8899}
+            with patch.object(kocom_wallpad, "async_setup_entry", new=AsyncMock(return_value=True)) as setup:
+                with self.assertRaises(InvalidData):
+                    await self.submit(form, {**payload, connected_key: ["unknown"]})
+                form = await self.submit(form, {**payload, connected_key: []})
+                self.assertEqual({connected_key: "no_connected_devices"}, form.get("errors"))
+                schema = form.get("data_schema")
+                assert schema is not None
+                field = next(key for key in schema.schema if str(key) == connected_key)
+                self.assertEqual([], field.description["suggested_value"])
+                self.assertEqual([self.entry], self.manager.async_entries(DOMAIN))
+                setup.assert_not_awaited()
+
+                result = await self.submit(form, {**payload, connected_key: ["motion", "light", "motion"]})
+                self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
+                created = result.get("result")
+                assert isinstance(created, ConfigEntry)
+                self.assertEqual(["light", "motion"], created.data[connected_key])
+
+        async def test_managed_device_reconfigure_rejects_empty_and_only_writes_changes(self):
+            original = dict(self.entry.data)
+            with patch.object(self.manager, "async_update_entry", wraps=self.manager.async_update_entry) as update:
+                form = await self.open_reconfigure()
+                self.assert_form(form, False, 1.0, 5.0)
+                form = await self.submit(form, {connected_key: []})
+                self.assertEqual({connected_key: "no_connected_devices"}, form.get("errors"))
+                self.assert_form(form, False, 1.0, 5.0, devices=[])
+                self.assertEqual(original, self.entry.data)
+                self.reload.assert_not_called()
+                result = await self.submit(form, {connected_key: device_kinds})
+                self.assertEqual("reconfigure_successful", result.get("reason"))
+                update.assert_not_called()
+            self.assertEqual(original, self.entry.data)
+            self.reload.assert_not_called()
+
+            # An unrelated change does not materialize the missing legacy key.
+            result = await self.submit(await self.open_reconfigure(), {self.key: True})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertNotIn(connected_key, self.entry.data)
+            self.reload.reset_mock()
+
+            form = await self.open_reconfigure()
+            result = await self.submit(form, {connected_key: ["gasvalve", "light", "gasvalve"]})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertEqual(["light", "gasvalve"], self.entry.data[connected_key])
+            self.reload.assert_called_once_with(self.entry.entry_id)
+
+            self.reload.reset_mock()
+            with patch.object(self.manager, "async_update_entry", wraps=self.manager.async_update_entry) as update:
+                for submission in ({}, {connected_key: ["gasvalve", "light"]}):
+                    form = await self.open_reconfigure()
+                    self.assert_form(form, True, 1.0, 5.0, devices=["light", "gasvalve"])
+                    result = await self.submit(form, submission)
+                    self.assertEqual("reconfigure_successful", result.get("reason"))
+                update.assert_not_called()
+            self.reload.assert_not_called()
+
+        async def test_managed_device_reconfigure_repairs_noncanonical_storage(self):
+            for stored, effective in (
+                (["unknown", "motion"], ["motion"]),
+                (["motion", "light", "motion"], ["light", "motion"]),
+                (["gasvalve", "outlet"], ["outlet", "gasvalve"]),
+                ("light", device_kinds),
+                (None, device_kinds),
+                ([], device_kinds),
+                (["unknown"], device_kinds),
+            ):
+                with self.subTest(stored=stored):
+                    self.manager.async_update_entry(self.entry, data={**self.entry.data, connected_key: stored})
+                    self.reload.reset_mock()
+                    form = await self.open_reconfigure()
+                    self.assert_form(form, False, 1.0, 5.0, devices=effective)
+                    result = await self.submit(form, {})
+                    self.assertEqual("reconfigure_successful", result.get("reason"))
+                    self.assertEqual(effective, self.entry.data[connected_key])
+                    self.reload.assert_called_once_with(self.entry.entry_id)
 
         async def test_managed_boiler_reconfigure_validates_sources_and_can_be_disabled(self):
             form = await self.open_reconfigure()

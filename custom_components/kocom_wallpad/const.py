@@ -25,6 +25,7 @@ PACKET_SUFFIX = bytes([0x0D, 0x0D])
 PACKET_LEN = 21
 
 CONF_CUTOFF_RELEASE_AFTER_LIGHT = "cutoff_release_after_light"
+CONF_CONNECTED_DEVICES = "connected_devices"
 CONF_ACK_WAIT = "ack_wait"
 CONF_REPORT_WAIT = "report_wait"
 CONF_BOILER_TARGET_HOLD = "boiler_target_hold"
@@ -94,6 +95,34 @@ class DeviceType(IntEnum):
     ELEVATOR = 9
     MOTION = 10
     AIRQUALITY = 11
+
+
+DEVICE_KIND_BY_TYPE = {
+    DeviceType.LIGHT: "light",
+    DeviceType.OUTLET: "outlet",
+    DeviceType.THERMOSTAT: "thermostat",
+    DeviceType.AIRCONDITIONER: "airconditioner",
+    DeviceType.VENTILATION: "ventilation",
+    DeviceType.GASVALVE: "gasvalve",
+    DeviceType.ELEVATOR: "elevator",
+    DeviceType.MOTION: "motion",
+    DeviceType.AIRQUALITY: "airquality",
+    DeviceType.DIMMINGLIGHT: "light",
+    DeviceType.LIGHTCUTOFF: "light",
+}
+# Storage order is defined by the identifiers above, not by device codes or labels.
+CONNECTED_DEVICE_KINDS = tuple(dict.fromkeys(DEVICE_KIND_BY_TYPE.values()))
+
+
+def normalize_connected_devices(value: object) -> list[str]:
+    """Return only known identifiers in storage order, without duplicates."""
+    return [kind for kind in CONNECTED_DEVICE_KINDS if kind in value] if isinstance(value, list) else []
+
+
+def connected_devices(data: object) -> list[str]:
+    """Read the effective selection, defaulting to all kinds for legacy entries."""
+    kinds = normalize_connected_devices(data.get(CONF_CONNECTED_DEVICES)) if isinstance(data, Mapping) else []
+    return kinds or list(CONNECTED_DEVICE_KINDS)
 
 
 class SubType(IntEnum):

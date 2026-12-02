@@ -40,6 +40,7 @@ from .const import (
     BOOTSTRAP_REQUERY_INTERVAL,
     CMD_CONFIRM_TIMEOUT,
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
+    DEVICE_KIND_BY_TYPE,
     DOMAIN,
     IDLE_GAP_SEC,
     LOGGER,
@@ -50,6 +51,7 @@ from .const import (
     THERMOSTAT_STALE_AFTER,
     DeviceType,
     SubType,
+    connected_devices,
     thermostat_waits,
 )
 from .controller import (
@@ -294,6 +296,7 @@ class KocomGateway:
         self.host = host
         self.port = port
         self.ack_wait, self.report_wait, _ = thermostat_waits(getattr(entry, "data", None))
+        self._connected_devices = frozenset(connected_devices(getattr(entry, "data", None)))
         self.conn = AsyncConnection(host=host, port=port)
         self.controller = KocomController(self)
         self.registry = EntityRegistry()
@@ -968,6 +971,9 @@ class KocomGateway:
             LOGGER.debug("수신 작업이 취소되었습니다")
             raise
 
+    def _is_device_selected(self, device_type: DeviceType) -> bool:
+        return DEVICE_KIND_BY_TYPE.get(device_type) in self._connected_devices
+
     async def async_send_action(
         self,
         key: DeviceKey,
@@ -976,6 +982,8 @@ class KocomGateway:
         context: object | None = None,
         **kwargs,
     ) -> bool:
+        if not self._is_device_selected(key.device_type):
+            return False
         if key.device_type == DeviceType.ELEVATOR and action != "turn_on":
             return False
         item = _CmdItem(
@@ -998,6 +1006,8 @@ class KocomGateway:
         waiter: _PendingWaiter | None = None,
         bootstrap_writes: dict[int, _ThermostatWrite] | None = None,
     ) -> bool:
+        if not self._is_device_selected(key.device_type):
+            return False
         item = _CmdItem(
             key=key,
             action="status_query",
@@ -1010,6 +1020,7 @@ class KocomGateway:
         return await self._async_queue_item(item)
 
     def _queue_after_command_query(self, command: _CmdItem) -> None:
+        # The sender already admitted the command for this same key.
         room = command.key.room_index
         if command.connection_generation == self._connection_generation:
             if room in self._after_command_queries:
@@ -1025,6 +1036,10 @@ class KocomGateway:
 
     def queue_thermostat_restore(self, key: DeviceKey, target: float, restore: int) -> None:
         """Queue one restore set_temperature without awaiting its result."""
+        # With heating deselected, skip restore queueing as well as bootstrap
+        # scheduling and the refresh sweep. Decoding still tracks bus activity.
+        if not self._is_device_selected(key.device_type):
+            return
         item = _CmdItem(
             key=key,
             action="set_temperature",
@@ -1045,7 +1060,10 @@ class KocomGateway:
                 item.future.set_result(False)
             raise
 
-    def on_device_state(self, dev: DeviceState) -> None:  
+    def on_device_state(self, dev: DeviceState) -> None:
+        if not self._is_device_selected(dev.key.device_type):
+            LOGGER.debug("선택하지 않은 기기 유형의 상태를 무시합니다: %s", dev.key.device_type.name)
+            return
         is_live = not self._restore_mode and self.conn._is_connected()
         is_primary_report = is_live and self._is_primary_thermostat(dev)
         if is_primary_report:
@@ -1165,6 +1183,8 @@ class KocomGateway:
 
     async def _async_refresh_stale_thermostats(self) -> None:
         """Queue one read for each stale confirmed primary in this connection."""
+        if not self._is_device_selected(DeviceType.THERMOSTAT):
+            return
         generation = self._connection_generation
         for dev in self.registry.all_by_platform(Platform.CLIMATE):
             if not self._is_bootstrap_session(generation):
@@ -1180,6 +1200,8 @@ class KocomGateway:
 
     def _schedule_bootstrap_queries(self) -> None:
         """Start one query task per socket session for every known primary thermostat."""
+        if not self._is_device_selected(DeviceType.THERMOSTAT):
+            return
         generation = self._connection_generation
         if self._bootstrap_scheduled_generation == generation:
             return
@@ -1834,6 +1856,9 @@ class KocomGateway:
                 waiter: _PendingWaiter | None = None
                 try:
                     if item is None or item.future.done():
+                        continue
+                    if not self._is_device_selected(item.key.device_type):
+                        item.future.set_result(False)
                         continue
 
                     if item.action == "status_query":

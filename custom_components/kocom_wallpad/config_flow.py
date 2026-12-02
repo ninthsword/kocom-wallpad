@@ -13,6 +13,9 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
 )
 
 from .boiler import DEFAULT_HEATING_STATE, boiler_sources
@@ -24,14 +27,25 @@ from .const import (
     CONF_BOILER_HEATING_STATE,
     CONF_BOILER_POWER,
     CONF_BOILER_TARGET_HOLD,
+    CONF_CONNECTED_DEVICES,
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
     CONF_REPORT_WAIT,
+    CONNECTED_DEVICE_KINDS,
     DEFAULT_TCP_PORT,
     DOMAIN,
     REPORT_WAIT_RANGE,
+    connected_devices,
+    normalize_connected_devices,
     thermostat_wait_value,
     thermostat_waits,
 )
+
+_CONNECTED_DEVICES_SELECTOR = SelectSelector(SelectSelectorConfig(
+    options=list(CONNECTED_DEVICE_KINDS),
+    multiple=True,
+    mode=SelectSelectorMode.LIST,
+    translation_key=CONF_CONNECTED_DEVICES,
+))
 
 _BOILER_FIELDS = (
     CONF_BOILER_TARGET_HOLD, CONF_BOILER_POWER, CONF_BOILER_HEATING,
@@ -88,6 +102,9 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             cutoff_release = user_input.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT, False)
             if type(cutoff_release) is not bool:
                 errors[CONF_CUTOFF_RELEASE_AFTER_LIGHT] = "invalid_cutoff_release"
+            devices = normalize_connected_devices(user_input.get(CONF_CONNECTED_DEVICES, list(CONNECTED_DEVICE_KINDS)))
+            if not devices:
+                errors[CONF_CONNECTED_DEVICES] = "no_connected_devices"
 
             # Preserve serial paths and existing host/unique ID spelling.
             if host.startswith("/"):
@@ -105,6 +122,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                     data={
                         CONF_HOST: host,
                         CONF_PORT: port,
+                        CONF_CONNECTED_DEVICES: devices,
                         CONF_CUTOFF_RELEASE_AFTER_LIGHT: cutoff_release,
                         **(boiler if CONF_BOILER_TARGET_HOLD in user_input else {}),
                     }
@@ -114,6 +132,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
         schema = cast(Any, vol.Schema({
             vol.Required(CONF_HOST): str,
             vol.Required(CONF_PORT, default=DEFAULT_TCP_PORT): int,
+            vol.Required(CONF_CONNECTED_DEVICES, default=list(CONNECTED_DEVICE_KINDS)): _CONNECTED_DEVICES_SELECTOR,
             vol.Required(CONF_CUTOFF_RELEASE_AFTER_LIGHT, default=False): bool,
             **_BOILER_FORM,
         }))
@@ -127,13 +146,20 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Change the communication settings for this entry."""
+        """Change the settings for this entry."""
         entry = self._get_reconfigure_entry()
         stored = entry.data.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT)
         ack_wait, report_wait, malformed = thermostat_waits(entry.data)
         if CONF_CUTOFF_RELEASE_AFTER_LIGHT in entry.data and type(stored) is not bool:
             malformed.add(CONF_CUTOFF_RELEASE_AFTER_LIGHT)
+        selected = connected_devices(entry.data)
+        stored_devices = entry.data.get(CONF_CONNECTED_DEVICES)
+        if CONF_CONNECTED_DEVICES in entry.data and (
+            not isinstance(stored_devices, list) or stored_devices != selected
+        ):
+            malformed.add(CONF_CONNECTED_DEVICES)
         current = {
+            CONF_CONNECTED_DEVICES: selected,
             CONF_CUTOFF_RELEASE_AFTER_LIGHT: stored is True,
             CONF_ACK_WAIT: ack_wait,
             CONF_REPORT_WAIT: report_wait,
@@ -157,9 +183,12 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             values.update(user_input)
         errors: dict[str, str] = {}
         if user_input is not None:
+            devices = normalize_connected_devices(values[CONF_CONNECTED_DEVICES])
             cutoff_release = values[CONF_CUTOFF_RELEASE_AFTER_LIGHT]
             ack = thermostat_wait_value(values[CONF_ACK_WAIT], ACK_WAIT_RANGE)
             report = thermostat_wait_value(values[CONF_REPORT_WAIT], REPORT_WAIT_RANGE)
+            if not devices:
+                errors[CONF_CONNECTED_DEVICES] = "no_connected_devices"
             if type(cutoff_release) is not bool:
                 errors[CONF_CUTOFF_RELEASE_AFTER_LIGHT] = "invalid_cutoff_release"
             if ack is None:
@@ -174,13 +203,16 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                     boiler_current.get(key, False if key == CONF_BOILER_TARGET_HOLD else None) != value
                     for key, value in boiler.items()
                 )
-                updates = {
+                updates: dict[str, Any] = {
+                    CONF_CONNECTED_DEVICES: devices,
                     CONF_CUTOFF_RELEASE_AFTER_LIGHT: cutoff_release,
                     CONF_ACK_WAIT: ack,
                     CONF_REPORT_WAIT: report,
                 }
                 if not malformed and not boiler_changed and updates == current:
                     return self.async_abort(reason="reconfigure_successful")
+                if devices == selected and CONF_CONNECTED_DEVICES not in malformed:
+                    updates.pop(CONF_CONNECTED_DEVICES)
                 if boiler_changed or boiler_errors:
                     updates.update(boiler)
                 # Native equality treats numeric 0/1 as booleans. Remove
@@ -196,6 +228,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                     reload_even_if_entry_is_unchanged=False,
                 )
         schema = cast(Any, vol.Schema({
+            vol.Optional(CONF_CONNECTED_DEVICES): _CONNECTED_DEVICES_SELECTOR,
             vol.Optional(CONF_CUTOFF_RELEASE_AFTER_LIGHT): bool,
             vol.Optional(CONF_ACK_WAIT): NumberSelector(NumberSelectorConfig(
                 mode=NumberSelectorMode.BOX, step=0.1, unit_of_measurement="s",

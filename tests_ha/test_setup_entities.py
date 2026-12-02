@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
 from homeassistant.components.fan import FanEntityFeature
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryState, ConfigFlowContext
 from homeassistant.const import Platform
-from homeassistant.core import State
+from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform as ep
@@ -146,9 +146,14 @@ async def test_entities_from_all_kocom_platforms_are_push_only(hass):
     async def start(gateway):
         for report in (
             "aa5530bc0001000e0100ff00000000000000fb0d0d",  # light
+            "aa5530bc0001003b0100ff00000000000000280d0d",  # outlet
             "aa5530bc00010036010011001600140000005f0d0d",  # thermostat
+            "aa5530bc000100390200100003001a1600006b0d0d",  # air conditioner
             "aa5530bc0001004800001102800007230200f40d0d",  # ventilation
+            "aa5530dc002c0101000200000000000000003c0d0d",  # gas valve
             "aa5530bc0001004400000331320000000000970d0d",  # elevator switch and sensors
+            "aa5530bc0001006000040000000000000000510d0d",  # motion
+            "aa5530bc00010098010023110258012c19328c0d0d",  # air quality
             "aa5530bc0001000eff6500000000000000005f0d0d",  # cutoff binary sensor
         ):
             gateway.controller.feed(bytes.fromhex(report))
@@ -161,6 +166,12 @@ async def test_entities_from_all_kocom_platforms_are_push_only(hass):
         assert await hass.config_entries.async_setup(entry.entry_id)
         try:
             await hass.async_block_till_done()
+            rows = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+            assert {DeviceType(int(row.unique_id.split("-", 1)[0])) for row in rows} == {
+                DeviceType.LIGHT, DeviceType.LIGHTCUTOFF, DeviceType.OUTLET, DeviceType.THERMOSTAT,
+                DeviceType.AIRCONDITIONER, DeviceType.VENTILATION, DeviceType.GASVALVE,
+                DeviceType.ELEVATOR, DeviceType.MOTION, DeviceType.AIRQUALITY,
+            }
             platforms = ep.async_get_platforms(hass, DOMAIN)
             assert {platform.domain for platform in platforms} == {
                 "light", "switch", "climate", "fan", "sensor", "binary_sensor",
@@ -169,6 +180,78 @@ async def test_entities_from_all_kocom_platforms_are_push_only(hass):
                 assert platform.entities, platform.domain
                 for entity in platform.entities.values():
                     assert entity.should_poll is False, entity.entity_id
+        finally:
+            assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_reconfigure_keeps_deselected_lighting_rows_without_restoring_or_readding_entities(
+    hass: HomeAssistant,
+) -> None:
+    host = "wallpad.invalid"
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": host, "port": 8899})
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    light_packets = (
+        (DeviceKey(DeviceType.LIGHT, 1, 0, SubType.NONE), Platform.LIGHT,
+         "aa5530bc0001000e0100ff00000000000000fb0d0d"),
+        (DeviceKey(DeviceType.LIGHTCUTOFF, 255, 0, SubType.NONE), Platform.BINARY_SENSOR,
+         "aa5530bc0001000eff6500000000000000005f0d0d"),
+    )
+    thermostat_key = DeviceKey(DeviceType.THERMOSTAT, 1, 0, SubType.NONE)
+    thermostat_packet = bytes.fromhex("aa5530bc00010036010011001600140000005f0d0d")
+
+    with (
+        patch.object(KocomGateway, "async_start", new=AsyncMock()),
+        patch.object(AsyncConnection, "_is_connected", return_value=True),
+        patch.object(AsyncConnection, "send", new=AsyncMock()) as send,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        try:
+            first: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+            for _, _, packet in light_packets:
+                first.controller.feed(bytes.fromhex(packet))
+            first.controller.feed(thermostat_packet)
+            await hass.async_block_till_done()
+            rows = []
+            cache = []
+            for key, platform, packet in light_packets:
+                entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{key.unique_id}:{host}")
+                assert entity_id is not None
+                row, state = registry.async_get(entity_id), hass.states.get(entity_id)
+                assert row is not None and state is not None and state.state == "on"
+                rows.append(row)
+                cache.append((state, {"packet": packet}))
+            mock_restore_cache_with_extra_data(hass, cache)
+
+            flow = await hass.config_entries.flow.async_init(
+                DOMAIN, context=ConfigFlowContext(source="reconfigure", entry_id=entry.entry_id),
+            )
+            result = await hass.config_entries.flow.async_configure(flow["flow_id"], {
+                "connected_devices": ["thermostat"],
+            })
+            assert result.get("reason") == "reconfigure_successful"
+            await hass.async_block_till_done()
+            reloaded: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+            assert reloaded is not first
+            for key, _, packet in light_packets:
+                assert reloaded.registry.get(key) is None
+                reloaded.controller.feed(bytes.fromhex(packet))
+                assert reloaded.registry.get(key) is None
+                assert not reloaded.is_device_state_confirmed(key)
+            reloaded.controller.feed(thermostat_packet)
+            await hass.async_block_till_done()
+            assert reloaded.is_device_available(thermostat_key)
+
+            provided = {
+                entity_id for platform in ep.async_get_platforms(hass, DOMAIN)
+                for entity_id in platform.entities
+            }
+            for row in rows:
+                retained = registry.async_get(row.entity_id)
+                assert retained is not None and retained.id == row.id
+                assert row.entity_id not in provided
+            send.assert_not_awaited()
         finally:
             assert await hass.config_entries.async_unload(entry.entry_id)
 
