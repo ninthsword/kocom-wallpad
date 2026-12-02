@@ -328,6 +328,9 @@ class KocomGateway:
         self._last_thermostat_activity: float | None = None
         self._pending_reports: dict[tuple[int, bytes], asyncio.TimerHandle] = {}
         self._query_observations: dict[int, _QueryObservation] = {}
+        self._unanswered_thermostat_queries: dict[int, tuple[float, int]] = {}
+        self._pending_thermostat_query_room: int | None = None
+        self._warned_thermostat_rooms: set[int] = set()
         self._thermostat_writes: dict[int, _ThermostatWrite] = {}
         self._after_command_queries: set[int] = set()
         self._command_watches: dict[int, _CommandWatch] = {}
@@ -368,6 +371,7 @@ class KocomGateway:
             self._boiler_unsubscribe()
             self._boiler_unsubscribe = None
         self._clear_thermostat_bus()
+        self._warned_thermostat_rooms.clear()
         self.controller.clear_change_record()
         LOGGER.info("게이트웨이를 종료합니다: %s:%s", self.host, self.port or "")
         if self._task_reader:
@@ -957,6 +961,8 @@ class KocomGateway:
             observation.timer.cancel()
         self._pending_reports.clear()
         self._query_observations.clear()
+        self._unanswered_thermostat_queries.clear()
+        self._pending_thermostat_query_room = None
         self._thermostat_writes.clear()
         self._after_command_queries.clear()
         self._command_watches.clear()
@@ -1176,6 +1182,20 @@ class KocomGateway:
             self._notify_pendings(dev)
             if is_primary_report:
                 self._observe_command_report(dev, before_dispatch=False)
+                # Keep the diagnostic out of state publication and command confirmation.
+                with contextlib.suppress(Exception):
+                    room = dev.key.room_index
+                    if self._pending_thermostat_query_room == room:
+                        self._pending_thermostat_query_room = None
+                    self._unanswered_thermostat_queries.pop(room, None)
+                    if room in self._warned_thermostat_rooms:
+                        self._warned_thermostat_rooms.remove(room)
+                        # The controller still has to dispatch this frame's other states.
+                        asyncio.get_running_loop().call_soon(self._log_thermostat_recovery, room)
+
+    def _log_thermostat_recovery(self, room: int) -> None:
+        with contextlib.suppress(Exception):
+            LOGGER.warning("난방 %d번 방 상태 보고를 다시 받았습니다", room)
 
     def is_device_available(self, key: DeviceKey) -> bool:
         """A restored state is display-only until a live packet confirms it."""
@@ -1240,10 +1260,33 @@ class KocomGateway:
             and monotonic() - received >= THERMOSTAT_STALE_AFTER
         )
 
+    def _warn_overdue_thermostat_rooms(self) -> None:
+        now = asyncio.get_running_loop().time()
+        overdue = sorted(
+            room
+            for room, (first_write, count) in self._unanswered_thermostat_queries.items()
+            if room not in self._warned_thermostat_rooms
+            and count >= const.THERMOSTAT_UNANSWERED_MIN_QUERIES
+            and now - first_write >= const.THERMOSTAT_UNANSWERED_AFTER
+        )
+        if overdue:
+            LOGGER.warning(
+                "난방 상태 보고 없음 (%s). 변환기, 버스, 난방 조절기 모두 원인일 수 있습니다. "
+                "이 진단은 연결이나 상태 표시에 영향을 주지 않습니다.",
+                ", ".join(f"{room}번 방" for room in overdue),
+            )
+            self._warned_thermostat_rooms.update(overdue)
+
     async def _async_refresh_stale_thermostats(self) -> None:
         """Queue one read for each stale confirmed primary in this connection."""
         if not self._is_device_selected(DeviceType.THERMOSTAT):
             return
+        try:
+            if self.conn._is_connected():
+                self._warn_overdue_thermostat_rooms()
+        except Exception:
+            with contextlib.suppress(Exception):
+                LOGGER.error("난방 상태 보고 진단 중 오류가 발생했습니다")
         generation = self._connection_generation
         for dev in self.registry.all_by_platform(Platform.CLIMATE):
             if not self._is_bootstrap_session(generation):
@@ -1650,11 +1693,16 @@ class KocomGateway:
             watch_late_report=self.thermostat_bus_stats.ack_seen,
         )
         self._query_observations[room] = observation
+        # The sender drains one query at a time. A live report or reconnect can
+        # invalidate this write without relying on the separate ACK observation.
+        self._pending_thermostat_query_room = room
         try:
             await self.conn.send(packet)
             self._last_tx_monotonic = loop.time()
             observation.written = True
         finally:
+            still_unanswered = self._pending_thermostat_query_room == room
+            self._pending_thermostat_query_room = None
             if not observation.written:
                 transmission.query_acknowledged = False
                 if self._thermostat_writes.get(room) is transmission:
@@ -1664,6 +1712,11 @@ class KocomGateway:
                     self._discard_query_observation(room)
                 elif observation.late_report_at is not None or self._last_tx_monotonic >= observation.timer.when():
                     self._finish_query_observation(room)
+
+        with contextlib.suppress(Exception):
+            if still_unanswered and self.conn._is_connected():
+                first_write, count = self._unanswered_thermostat_queries.get(room, (started_at, 0))
+                self._unanswered_thermostat_queries[room] = (first_write, count + 1)
 
     async def _async_write_command(self, item: _CmdItem, packet: bytes, waiter: _PendingWaiter) -> None:
         room = item.key.room_index

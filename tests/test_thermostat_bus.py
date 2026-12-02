@@ -19,6 +19,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
 from custom_components.kocom_wallpad import const, controller, gateway
+from custom_components.kocom_wallpad.climate import KocomClimate
 from custom_components.kocom_wallpad.const import DeviceType, SubType
 from custom_components.kocom_wallpad.models import DeviceKey, DeviceState
 
@@ -761,6 +762,355 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({}, self.gateway._query_observations)
         self.assertEqual(1, self.stats.ignored_queries)
         self.assertEqual(["난방 4번 방 조회 무시 (누적 1회)"], self._records(logging.DEBUG, "조회 무시"))
+
+    async def _write_bootstrap_query(self, room: int, seconds: float = 0) -> None:
+        query = self._query(room)
+        await self._advance(seconds)
+        self._assert_result(query)
+
+    def _reconnect(self) -> None:
+        for connected in (False, True):
+            self.connection.connected = connected
+            self.gateway._sync_connection_availability()
+
+    def _assert_unanswered_warnings(self, *room_lists: str) -> None:
+        self.assertEqual(
+            [
+                f"난방 상태 보고 없음 ({rooms}). 변환기, 버스, 난방 조절기 모두 원인일 수 있습니다. "
+                "이 진단은 연결이나 상태 표시에 영향을 주지 않습니다."
+                for rooms in room_lists
+            ],
+            self._records(logging.WARNING, "난방 상태 보고 없음"),
+        )
+
+    def _recovery_logs(self) -> list[str]:
+        return self._records(logging.WARNING, "상태 보고를 다시 받았습니다")
+
+    async def test_registry_only_bootstrap_room_warns_at_ten_minutes(self) -> None:
+        row = SimpleNamespace(entity_id="climate.test", unique_id="5-0_0-0:test")
+        with (
+            patch.object(gateway.er, "async_entries_for_config_entry", return_value=[row]),
+            patch.object(gateway.restore_state, "async_get", return_value=SimpleNamespace(last_states={})),
+        ):
+            await self.gateway.async_get_entity_registry()
+        self.assertEqual([], self.gateway.get_devices_from_platform(Platform.CLIMATE))
+        self.gateway._schedule_bootstrap_queries()
+        first_write = self.now
+        await self._advance()
+        await self._advance(self.gateway.report_wait + 0.01)
+        await self._advance(const.SEND_RETRY_GAP + 0.01)
+        self.assertEqual([(0, 0x3A), (0, 0x3A)], [(p[6], p[9]) for p in self.connection.sent])
+
+        self.now = first_write + 599.99
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        self.now = first_write + 600
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("0번 방")
+        self.assertEqual(2, len(self.connection.sent))
+        self.assertEqual([], self.gateway.get_devices_from_platform(Platform.CLIMATE))
+
+    async def test_queued_skipped_draining_and_failed_queries_do_not_count(self) -> None:
+        await self._write_bootstrap_query(1)
+        self.now += 600
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+
+        self.connection.idle = False
+        skipped = self._query(1)
+        await self._advance()
+        self.assertFalse(skipped.done())
+        self.assertEqual(1, len(self.connection.sent))
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        await self._advance(7.01)
+        self._assert_result(skipped, False)
+        self.assertEqual(1, len(self.connection.sent))
+
+        self.connection.idle = True
+        drain = asyncio.Event()
+
+        async def failed_send(packet: bytes) -> int:
+            self.connection.sent.append(packet)
+            await drain.wait()
+            raise OSError("simulated drain failure")
+
+        with patch.object(self.connection, "send", failed_send):
+            failing = self._query(1)
+            await self._advance()
+            self.assertFalse(failing.done())
+            self.assertEqual(2, len(self.connection.sent))
+            await self.gateway._async_refresh_stale_thermostats()
+            self._assert_unanswered_warnings()
+            drain.set()
+            await self._advance()
+            self._assert_result(failing, False)
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+
+        await self._write_bootstrap_query(1)
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방")
+
+    async def test_echo_during_a_slow_first_write_does_not_reset_its_start(self) -> None:
+        drain = asyncio.Event()
+
+        async def echoing_send(packet: bytes) -> int:
+            self.gateway.controller.feed(packet)
+            await drain.wait()
+            return len(packet)
+
+        first_write = self.now
+        with patch.object(self.connection, "send", echoing_send):
+            first = self._query(1)
+            await self._advance()
+            self.assertFalse(first.done())
+            await self._advance(4.0)
+            drain.set()
+            await self._advance()
+            self._assert_result(first)
+        await self._write_bootstrap_query(1)
+        self.now = first_write + 600
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방")
+
+    async def test_live_report_clears_earlier_query_and_invalidates_draining_write(self) -> None:
+        await self._write_bootstrap_query(1)
+        drain = asyncio.Event()
+
+        async def blocked_send(packet: bytes) -> int:
+            await drain.wait()
+            return len(packet)
+
+        with patch.object(self.connection, "send", blocked_send):
+            interrupted = self._query(1)
+            await self._advance(1.0)
+            self.assertFalse(interrupted.done())
+            self._report(1)
+            drain.set()
+            await self._advance()
+            self._assert_result(interrupted)
+
+        self._make_stale(1)
+        await self.gateway._async_refresh_stale_thermostats()
+        self.assertEqual(2, len(self.connection.sent))
+        await self._advance(600)
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        self.assertEqual([], self._recovery_logs())
+
+    async def test_reconnect_starts_over_even_if_an_old_query_is_still_draining(self) -> None:
+        await self._write_bootstrap_query(1)
+        drain = asyncio.Event()
+
+        async def blocked_send(packet: bytes) -> int:
+            await drain.wait()
+            return len(packet)
+
+        with patch.object(self.connection, "send", blocked_send):
+            interrupted = self._query(1)
+            await self._advance(600)
+            old_write = self.now
+            self.assertFalse(interrupted.done())
+            await self._advance(2.0)
+            self._reconnect()
+            drain.set()
+            await self._advance()
+            self._assert_result(interrupted)
+
+        new_write = self.now
+        await self._write_bootstrap_query(1)
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        self.now = old_write + 600
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        await self._write_bootstrap_query(1)
+        self.now = new_write + 599.99
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        self.now = new_write + 600
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방")
+
+    async def test_unanswered_sweep_skips_no_queries_deselected_heating_and_disconnected_link(self) -> None:
+        self.now += 1200
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        self.assertEqual([], self.connection.sent)
+
+        await self._write_bootstrap_query(1)
+        await self._write_bootstrap_query(1, 1.0)
+        self.now += 600
+        with patch.object(self.gateway, "_connected_devices", frozenset({"light"})):
+            await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        with patch.object(self.connection, "connected", False):
+            await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings()
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방")
+
+    async def test_unanswered_sweep_names_only_new_rooms_even_across_reconnect(self) -> None:
+        first_write = self.now
+        for room, seconds in ((1, 0.0), (1, 1.0), (2, 1.0), (2, 1.0)):
+            await self._write_bootstrap_query(room, seconds)
+
+        self.now = first_write + 600
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방")
+        self.now += 2
+        await self.gateway._async_refresh_stale_thermostats()
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방", "2번 방")
+
+        self._reconnect()
+        for room, seconds in ((1, 0.0), (1, 1.0), (2, 1.0), (2, 1.0)):
+            await self._write_bootstrap_query(room, seconds)
+        self.now += 600
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방", "2번 방")
+        self._report(2)
+        await self._advance()
+        self.assertEqual(["난방 2번 방 상태 보고를 다시 받았습니다"], self._recovery_logs())
+
+    async def test_rooms_warn_together_recover_separately_and_warn_on_the_next_outage(self) -> None:
+        for room, seconds in ((2, 0.0), (1, 1.0), (2, 1.0), (1, 1.0)):
+            await self._write_bootstrap_query(room, seconds)
+        self.now += 600
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방, 2번 방")
+
+        with patch.object(self.gateway, "_restore_mode", True):
+            self._report(1)
+        self.assertFalse(self.gateway.is_device_state_confirmed(_room(1)))
+        self._report(3)
+        await self._advance()
+        self.assertEqual([], self._recovery_logs())
+        self.gateway.controller.feed(_frame(2) + _frame(1))
+        self._report(1)
+        await self._advance()
+        recovered = ["난방 2번 방 상태 보고를 다시 받았습니다", "난방 1번 방 상태 보고를 다시 받았습니다"]
+        self.assertEqual(recovered, self._recovery_logs())
+
+        self._make_stale(1)
+        await self.gateway._async_refresh_stale_thermostats()
+        await self._advance(1.0)
+        await self.gateway._async_refresh_stale_thermostats()
+        self.now += 599
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방, 2번 방", "1번 방")
+        self._report(1)
+        await self._advance()
+        self.assertEqual([*recovered, recovered[-1]], self._recovery_logs())
+
+    async def test_stale_sweep_and_after_command_writes_count_without_changing_climate_or_packets(self) -> None:
+        key = _room(1)
+
+        def climate_state() -> tuple[HVACMode | None, float | None, float | None, bool, bool]:
+            dev = self.gateway.registry.get(key)
+            assert dev is not None
+            climate = KocomClimate(self.gateway, dev)
+            return (
+                climate.hvac_mode, climate.native_current_temperature, climate.native_target_temperature,
+                climate.available, climate.extra_state_attributes["physical_state_confirmed"],
+            )
+
+        self._report(1)
+        self._make_stale(1)
+        self.connection.on_send = None
+        query_packet, _, _ = self.gateway.controller.generate_command(key, "status_query")
+        command_packet, _, _ = self.gateway.controller.generate_command(key, "set_temperature", target_temp=27)
+        first_write = self.now
+        await self.gateway._async_refresh_stale_thermostats()
+        command = asyncio.create_task(self.gateway.async_send_action(key, "set_temperature", target_temp=27))
+        await self._advance(1.0)
+        self.assertEqual([query_packet, command_packet], self.connection.sent)
+        self.gateway.controller.feed(_frame(1, 27, code=0xDC))
+        await self._advance(self.gateway.report_wait + 0.01)
+        self._assert_result(command, False)
+        self.assertEqual([query_packet, command_packet, query_packet], self.connection.sent)
+        self.assertEqual(1, self.stats.missing_command_reports)
+
+        self.now = first_write + 600
+        warning_counts_at_write: list[int] = []
+        self.connection.on_send = lambda _packet: warning_counts_at_write.append(
+            len(self._records(logging.WARNING, "난방 상태 보고 없음"))
+        )
+        with patch.object(gateway, "async_dispatcher_send") as dispatch:
+            await self.gateway._async_refresh_stale_thermostats()
+            dispatch.assert_not_called()
+        self._assert_unanswered_warnings("1번 방")
+        self.assertEqual([1], warning_counts_at_write)
+        self.assertEqual((HVACMode.HEAT, 24.0, 25.0, True, True), climate_state())
+        self._report(1, 27)
+        await self._advance()
+        self.assertEqual(["난방 1번 방 상태 보고를 다시 받았습니다"], self._recovery_logs())
+        self.assertEqual((HVACMode.HEAT, 24.0, 27.0, True, True), climate_state())
+        self.assertEqual([query_packet, command_packet, query_packet, query_packet], self.connection.sent)
+
+    async def test_unanswered_check_error_does_not_stop_the_stale_sweep(self) -> None:
+        self._report(1)
+        self._make_stale(1)
+        with patch.object(self.gateway, "_warn_overdue_thermostat_rooms", side_effect=RuntimeError("check failed")):
+            await self.gateway._async_refresh_stale_thermostats()
+        self.assertEqual([(1, 0x3A)], [(p[6], p[9]) for p in self.connection.sent])
+        self.assertEqual(
+            ["난방 상태 보고 진단 중 오류가 발생했습니다"],
+            self._records(logging.ERROR, "난방 상태 보고 진단"),
+        )
+
+    async def test_diagnostic_accounting_errors_do_not_escape_send_or_receive(self) -> None:
+        with patch.object(self.gateway, "_unanswered_thermostat_queries") as counts:
+            counts.get.side_effect = RuntimeError("count failed")
+            counts.pop.side_effect = RuntimeError("reset failed")
+            await self._write_bootstrap_query(1)
+            self.gateway.controller.feed(_frame(1, hot_temp=37))
+            counts.get.assert_called_once()
+            counts.pop.assert_called_once_with(1, None)
+        self.assertEqual(1, len(self.connection.sent))
+        self.assertTrue(self.gateway.is_device_state_confirmed(_room(1)))
+        self.assertIsNotNone(self.gateway.registry.get(DeviceKey(DeviceType.THERMOSTAT, 1, 0, SubType.HOTTEMP)))
+        self._assert_no_record("수신 패킷을 처리하지 못했습니다")
+
+    async def test_slow_failing_recovery_log_does_not_delay_command_confirmation(self) -> None:
+        await self._write_bootstrap_query(1)
+        await self._write_bootstrap_query(1, 1.0)
+        await self._advance(600)
+        await self.gateway._async_refresh_stale_thermostats()
+        self._assert_unanswered_warnings("1번 방")
+
+        self.connection.on_send = None
+        command = asyncio.create_task(self.gateway.async_send_action(_room(1), "set_temperature", target_temp=27))
+        await self._advance()
+        self.gateway.controller.feed(_frame(1, 27, code=0xDC))
+        await self._advance(self.gateway.report_wait - 0.01)
+        self.assertFalse(command.done())
+
+        hot_temp_key = DeviceKey(DeviceType.THERMOSTAT, 1, 0, SubType.HOTTEMP)
+        self.assertIsNone(self.gateway.registry.get(hot_temp_key))
+        hot_temp_known_at_log: list[bool] = []
+
+        def fail_to_log(*_args: object) -> None:
+            hot_temp_known_at_log.append(self.gateway.registry.get(hot_temp_key) is not None)
+            self.now += 1.0
+            raise RuntimeError("recovery log failed")
+
+        with (
+            patch.object(const.LOGGER, "warning", side_effect=fail_to_log) as log,
+            patch.object(asyncio.get_running_loop(), "call_exception_handler") as loop_error,
+        ):
+            self.gateway.controller.feed(_frame(1, 27, hot_temp=37))
+            await self._advance()
+        log.assert_called_once_with("난방 %d번 방 상태 보고를 다시 받았습니다", 1)
+        self.assertEqual([True], hot_temp_known_at_log)
+        loop_error.assert_not_called()
+        self._assert_result(command)
+        self.assertEqual([0x3A, 0x3A, 0], [p[9] for p in self.connection.sent])
+        self._assert_no_record("수신 패킷을 처리하지 못했습니다")
+        self._report(1, 27)
+        await self._advance()
+        self.assertEqual([], self._recovery_logs())
 
     async def test_pending_windows_expire_independently_without_a_queued_write(self) -> None:
         self._report(1, ack=True)
