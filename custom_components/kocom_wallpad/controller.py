@@ -366,7 +366,10 @@ class KocomController:
         self._rx_buf.extend(chunk)
         for pkt in self._split_buf():
             LOGGER.debug("패킷을 수신했습니다: raw=%s", pkt.hex())
-            self._dispatch_packet(pkt)
+            try:
+                self._dispatch_packet(pkt)
+            except Exception:
+                LOGGER.exception("수신 패킷을 처리하지 못했습니다: raw=%s", pkt.hex())
 
     def _split_buf(self) -> list[bytes]:
         packets: list[bytes] = []

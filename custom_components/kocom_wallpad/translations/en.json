@@ -7,6 +7,7 @@
                 "data": {
                     "host": "Host",
                     "port": "Port",
+                    "connected_devices": "연결된 장치",
                     "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
                     "boiler_target_hold": "Hold displayed heating setpoint",
                     "boiler_power": "Boiler instantaneous power",
@@ -16,6 +17,7 @@
                 },
                 "data_description": {
                     "host": "If it is serial communication, enter Host and ignore Port.",
+                    "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
                     "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
                     "boiler_target_hold": "Keep the Home Assistant setpoint displayed for up to 60 seconds while checking for a boiler start. Off by default.",
                     "boiler_power": "Select an instantaneous power sensor that reports W or kW.",
@@ -25,8 +27,9 @@
                 }
             },
             "reconfigure": {
-                "description": "통신 및 난방 표시 설정을 변경하세요.",
+                "description": "연결된 장치, 통신 및 난방 표시 설정을 변경하세요.",
                 "data": {
+                    "connected_devices": "연결된 장치",
                     "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
                     "ack_wait": "단말기 확인 응답 대기",
                     "report_wait": "단말기 상태 보고 대기",
@@ -37,6 +40,7 @@
                     "boiler_dhw": "Boiler hot-water status"
                 },
                 "data_description": {
+                    "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
                     "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
                     "ack_wait": "난방 요청을 보낸 뒤 단말기의 확인 응답을 기다리는 시간입니다. 0.5초부터 3초까지 설정할 수 있으며 기본값은 1초입니다.",
                     "report_wait": "확인 응답을 받은 난방 명령이나 조회의 상태 보고를 송신 시점부터 기다리는 시간입니다. 2초부터 10초까지 설정할 수 있으며 기본값은 5초입니다.",
@@ -56,6 +60,7 @@
             "invalid_host": "Enter a host or serial device path.",
             "invalid_port": "Enter a TCP port from 1 to 65535.",
             "cannot_connect": "Failed to connect.",
+            "no_connected_devices": "연결된 장치를 하나 이상 선택하세요.",
             "invalid_cutoff_release": "추가 송신 여부를 켜짐 또는 꺼짐으로 선택하세요.",
             "invalid_ack_wait": "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요.",
             "invalid_report_wait": "상태 보고 대기 시간은 2초부터 10초 사이로 입력하세요.",
@@ -65,6 +70,21 @@
             "duplicate_boiler_source": "Choose a different entity for each field.",
             "invalid_boiler_heating_state": "Enter a valid active heating state reported by the sensor.",
             "boiler_dhw_required": "Select a hot-water binary sensor when using a status sensor."
+        }
+    },
+    "selector": {
+        "connected_devices": {
+            "options": {
+                "light": "조명",
+                "outlet": "콘센트",
+                "thermostat": "난방",
+                "airconditioner": "에어컨",
+                "ventilation": "환기",
+                "gasvalve": "가스밸브",
+                "elevator": "엘리베이터",
+                "motion": "현관 움직임 감지기",
+                "airquality": "공기질 센서"
+            }
         }
     },
     "entity": {

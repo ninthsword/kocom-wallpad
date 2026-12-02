@@ -33,6 +33,8 @@ ENTITY_DESCRIPTION_MAP = {
 class KocomBaseEntity(RestoreEntity):
     """Base class for Kocom entities."""
 
+    _attr_should_poll = False
+
     def __init__(self, gateway, device) -> None:
         """Initialize the base entity."""
         super().__init__()

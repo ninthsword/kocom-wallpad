@@ -7,7 +7,7 @@ import logging
 import unittest
 from types import MappingProxyType, SimpleNamespace
 from typing import Literal
-from unittest.mock import create_autospec, patch
+from unittest.mock import AsyncMock, create_autospec, patch
 
 import test_control_path_safety as offline
 
@@ -34,11 +34,12 @@ def _room(index: int) -> DeviceKey:
 def _frame(
     room: int, target: int = 25, *, code: int = 0xBC, command: int = 0x00,
     from_wallpad: bool = False, away: bool = False, current: int = 24, mode: int = 0x11,
+    hot_temp: int = 0, heat_temp: int = 0,
 ) -> bytes:
     wallpad = b"\x01\x00"
     thermostat = bytes((0x36, room))
     addresses = thermostat + wallpad if from_wallpad else wallpad + thermostat
-    payload = bytes((mode, away, target, 0, current, 0, 0, 0)) if command == 0 else bytes(8)
+    payload = bytes((mode, away, target, hot_temp, current, heat_temp, 0, 0)) if command == 0 else bytes(8)
     body = bytes((0x30, code, 0)) + addresses + bytes((command,)) + payload
     return b"\xaa\x55" + body + bytes((sum(body) % 256, 0x0D, 0x0D))
 
@@ -108,9 +109,13 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(loop, "time", lambda: self.now))
         self.enterContext(patch.object(loop, "slow_callback_duration", float("inf")))
         self.enterContext(patch.object(gateway, "AsyncConnection", offline._FakeConnection))
+        self._start_gateway({})
+        self.logs = self.enterContext(self.assertLogs(const.LOGGER, level="DEBUG"))
+
+    def _start_gateway(self, data: dict[str, object]) -> None:
         self.gateway = gateway.KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True, data={}),
+            create_autospec(ConfigEntry, instance=True, data=data, entry_id="entry"),
             "test", 1,
         )
         connection = self.gateway.conn
@@ -120,7 +125,6 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._sync_connection_availability()
         self.gateway._task_sender = asyncio.create_task(self.gateway._sender_loop())
         self.stats = self.gateway.thermostat_bus_stats
-        self.logs = self.enterContext(self.assertLogs(const.LOGGER, level="DEBUG"))
 
     async def asyncTearDown(self) -> None:
         await self.gateway.async_stop()
@@ -173,6 +177,131 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
 
     def _make_stale(self, room: int) -> None:
         self.gateway._primary_report_times[_room(room).key] -= gateway.THERMOSTAT_STALE_AFTER + 1
+
+    async def _select_kinds(self, *kinds: str) -> None:
+        await self.gateway.async_stop()
+        self._start_gateway({"connected_devices": list(kinds)})
+
+    async def test_unselected_reports_stop_before_state_publication(self) -> None:
+        await self._select_kinds("thermostat")
+        with patch.object(gateway, "async_dispatcher_send") as dispatch:
+            self.gateway.controller.feed(offline._light_report(1, b"\xff" + bytes(7)))
+            for name in ("cutoff_on", "vent_on", "gas_closed"):
+                self.gateway.controller.feed(bytes.fromhex(offline._REPORTS[name]))
+            dimming = DeviceKey(DeviceType.DIMMINGLIGHT, 1, 0, SubType.NONE)
+            # Dimming is a device-key alias, not a new wire decoder.
+            self.gateway.on_device_state(DeviceState(dimming, Platform.LIGHT, {}, True))
+            self.assertEqual({}, self.gateway.registry.by_platform)
+            self.assertEqual(set(), self.gateway._live_device_keys)
+            dispatch.assert_not_called()
+
+            self._report(1)
+            self.assertIsNotNone(self.gateway.registry.get(_room(1)))
+            self.assertTrue(self.gateway.is_device_state_confirmed(_room(1)))
+            dispatch.assert_any_call(
+                self.gateway.hass, self.gateway.async_signal_new_device(Platform.CLIMATE),
+                [self.gateway.registry.get(_room(1))],
+            )
+
+    async def _assert_report_hold_with_selection(self, *, heating: bool) -> None:
+        await self._select_kinds(*(("light", "thermostat") if heating else ("light",)))
+        self._ack(1)
+        with patch.object(gateway, "async_dispatcher_send") as dispatch:
+            self.gateway.controller.feed(_frame(1, hot_temp=37, heat_temp=50))
+            light = self._light()
+            await self._advance(0.1)
+            self.assertEqual([], self.connection.sent)
+            self.gateway.controller.feed(_frame(1, code=0xDC, from_wallpad=True, hot_temp=37, heat_temp=50))
+            await self._advance(0.02)
+            self._assert_result(light)
+            self.assertEqual([0x0E], [packet[5] for packet in self.connection.sent])
+            states = [state for args in dispatch.call_args_list for state in args.args[2]]
+            self.assertEqual(
+                {SubType.NONE, SubType.HOTTEMP, SubType.HEATTEMP, SubType.ERRCODE} if heating else set(),
+                {state.key.sub_type for state in states if state.key.device_type == DeviceType.THERMOSTAT},
+            )
+        for subtype in (SubType.NONE, SubType.HOTTEMP, SubType.HEATTEMP, SubType.ERRCODE):
+            key = DeviceKey(DeviceType.THERMOSTAT, 1, 0, subtype)
+            self.assertEqual(heating, self.gateway.registry.get(key) is not None)
+
+    async def test_unselected_thermostat_still_holds_selected_light_write(self) -> None:
+        await self._assert_report_hold_with_selection(heating=False)
+
+    async def test_selected_thermostat_still_holds_selected_light_write(self) -> None:
+        await self._assert_report_hold_with_selection(heating=True)
+
+    async def test_unselected_thermostat_does_not_schedule_bootstrap_from_registry(self) -> None:
+        await self._select_kinds("light")
+        row = SimpleNamespace(entity_id="climate.test", unique_id="5-1_0-0:test")
+        with (
+            patch.object(gateway.er, "async_entries_for_config_entry", return_value=[row]),
+            patch.object(self.gateway, "_async_put_entity_dispatch_packet", new=AsyncMock()),
+        ):
+            await self.gateway.async_get_entity_registry()
+        self.assertEqual({_room(1)}, self.gateway._bootstrap_registry_keys)
+        self.connection.connected = False
+        self.gateway._sync_connection_availability()
+        self.connection.connected = True
+        self.gateway._sync_connection_availability()
+        self.assertIsNone(self.gateway._task_bootstrap_queries)
+        self.assertTrue(self.gateway._tx_queue.empty())
+        self.assertEqual([], self.connection.sent)
+
+    async def test_unselected_thermostat_does_not_create_refresh_item(self) -> None:
+        await self._select_kinds("light")
+        key = _room(1)
+        self.gateway.registry.upsert(DeviceState(key, Platform.CLIMATE, {}, {}))
+        self.gateway._live_device_keys.add(key.key)
+        self.gateway._primary_report_times[key.key] = gateway.monotonic() - gateway.THERMOSTAT_STALE_AFTER - 1
+        self.assertTrue(self.gateway._is_stale_thermostat(key))
+        with patch.object(self.gateway, "_async_queue_item", new=AsyncMock(return_value=False)) as queue:
+            await self.gateway._async_refresh_stale_thermostats()
+        queue.assert_not_awaited()
+        self.assertEqual([], self.connection.sent)
+
+    async def test_unselected_thermostat_away_exit_does_not_queue_restore(self) -> None:
+        await self._select_kinds("light")
+        self._report(1, 22, ack=True)
+        self._report(1, 10, ack=True, away=True)
+        self._report(1, 10, ack=True)
+        self.assertEqual(22, self.gateway.controller.home_target(1))
+        self.assertTrue(self.gateway._tx_queue.empty())
+        self.assertEqual([], self.connection.sent)
+
+    async def test_unselected_commands_do_not_create_queue_items(self) -> None:
+        await self._select_kinds("thermostat")
+        with patch.object(self.gateway, "_async_queue_item", new=AsyncMock(return_value=False)) as queue:
+            for device_type in (
+                DeviceType.LIGHT, DeviceType.DIMMINGLIGHT, DeviceType.LIGHTCUTOFF,
+                DeviceType.VENTILATION, DeviceType.GASVALVE,
+            ):
+                room = 255 if device_type == DeviceType.LIGHTCUTOFF else 1
+                key = DeviceKey(device_type, room, 0, SubType.NONE)
+                self.assertFalse(await self.gateway.async_send_action(key, "turn_off"))
+        queue.assert_not_awaited()
+        self.assertEqual([], self.connection.sent)
+
+    async def test_sender_rejects_queued_unselected_keys_before_generation(self) -> None:
+        await self._select_kinds("outlet")
+        keys_and_actions = (
+            (_LIGHT, "turn_off"),
+            (DeviceKey(DeviceType.DIMMINGLIGHT, 1, 0, SubType.NONE), "turn_off"),
+            (_CUTOFF, "turn_off"),
+            (DeviceKey(DeviceType.VENTILATION, 0, 0, SubType.NONE), "turn_off"),
+            (DeviceKey(DeviceType.GASVALVE, 1, 0, SubType.NONE), "turn_off"),
+            (_room(1), "status_query"),
+        )
+        items = [
+            gateway._CmdItem(key, action, {}, self.gateway._connection_generation)
+            for key, action in keys_and_actions
+        ]
+        with patch.object(self.gateway.controller, "generate_command", side_effect=ValueError) as generate:
+            for item in items:
+                self.gateway._tx_queue.put_nowait(item)
+            await self._advance()
+        self.assertEqual([False] * len(items), [item.future.result() for item in items])
+        generate.assert_not_called()
+        self.assertEqual([], self.connection.sent)
 
     async def test_bus_wide_hold_matches_room_and_full_payload(self) -> None:
         self._ack(1)

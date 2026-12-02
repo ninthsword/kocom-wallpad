@@ -206,6 +206,41 @@ async def test_hvac_heat_during_away_writes_the_pre_away_target(hass: HomeAssist
 
 
 @pytest.mark.asyncio
+async def test_set_temperature_off_writes_only_the_existing_off_frame(hass: HomeAssistant) -> None:
+    async with loaded(hass, AT_HOME) as wallpad:
+        await wallpad.call("set_hvac_mode", {"hvac_mode": "off"})
+        off_frame = _command(0x01, NONE, HOME_TARGET)
+        assert wallpad.commands == [off_frame]
+
+        wallpad.feed(AT_HOME)
+        await wallpad.settle()
+        wallpad.sent.clear()
+        await wallpad.call("set_temperature", {"temperature": 23, "hvac_mode": "off"})
+        assert wallpad.commands == [off_frame]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["heat", None])
+async def test_set_temperature_heat_or_omitted_mode_keeps_the_temperature_frame(
+    hass: HomeAssistant, mode: str | None
+) -> None:
+    async with loaded(hass, AT_HOME) as wallpad:
+        data: dict[str, Any] = {"temperature": 23}
+        if mode is not None:
+            data["hvac_mode"] = mode
+        await wallpad.call("set_temperature", data)
+        assert wallpad.commands == [_command(HEAT, NONE, 23)]
+
+
+@pytest.mark.asyncio
+async def test_set_temperature_rejects_unsupported_thermostat_mode(hass: HomeAssistant) -> None:
+    async with loaded(hass, AT_HOME) as wallpad:
+        with pytest.raises(HomeAssistantError, match="지원하지 않는 모드"):
+            await wallpad.call("set_temperature", {"temperature": 23, "hvac_mode": "cool"})
+        assert wallpad.sent == []
+
+
+@pytest.mark.asyncio
 async def test_wallpad_exit_restores_the_pre_away_target_once(hass: HomeAssistant) -> None:
     async with loaded(hass, AT_HOME) as wallpad:
         wallpad.feed(AWAY_REPORT)
@@ -228,6 +263,7 @@ async def test_wallpad_exit_restores_the_pre_away_target_once(hass: HomeAssistan
         ("set_preset_mode", {"preset_mode": "none"}),
         ("set_hvac_mode", {"hvac_mode": "off"}),
         ("set_hvac_mode", {"hvac_mode": "heat"}),
+        ("set_temperature", {"temperature": "23", "hvac_mode": "off"}),
     ],
 )
 async def test_unconfirmed_room_commands_fail_without_a_command_frame(

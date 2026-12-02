@@ -114,7 +114,13 @@ def _install_homeassistant_shims() -> None:
         if package == "switch":
             _set_attributes(module, SwitchEntity=object)
         if package == "sensor":
-            _set_attributes(module, SensorEntity=object)
+            class _SensorEntity:
+                @property
+                def state_class(self):
+                    return getattr(self, "_attr_state_class", None)
+
+            _set_attributes(module, SensorEntity=_SensorEntity,
+                            SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement"))
         setattr(module, f"{package.title().replace('_', '')}EntityDescription", _EntityDescription)
         setattr(components, package, module)
 
@@ -174,7 +180,8 @@ def _install_homeassistant_shims() -> None:
     _set_attributes(helpers, device_registry=device_registry)
     _set_attributes(helpers, restore_state=restore_state)
     _set_attributes(helpers, dispatcher=dispatcher)
-    _set_attributes(_module("serialx"), open_serial_connection=None)
+    _set_attributes(_module("serialx"), open_serial_connection=None,
+                    SerialException=type("SerialException", (Exception,), {}))
     util = _module("homeassistant.util")
     percentage = _module("homeassistant.util.percentage")
     _set_attributes(percentage, ordered_list_item_to_percentage=lambda values, value: int(
@@ -188,6 +195,8 @@ def _install_homeassistant_shims() -> None:
 
 _install_homeassistant_shims()
 
+import serialx
+from homeassistant.components.sensor import SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
@@ -850,6 +859,21 @@ class ProtocolFixtureTests(unittest.TestCase):
         self.assertEqual([(SubType.PM10, 5), (SubType.CO2, 800), (SubType.HUMIDITY, 30)],
                          [(state.key.sub_type, state.state) for state in second])
 
+    def test_airquality_sensors_report_measurement_state_class(self):
+        gateway = create_autospec(KocomGateway, instance=True, host="test", device_registry_id=None)
+        states = self.report("airquality_status")
+        self.assertEqual(6, len(states))
+        for state in states:
+            with self.subTest(subtype=state.key.sub_type):
+                self.assertEqual(SensorStateClass.MEASUREMENT, KocomSensor(gateway, state).state_class)
+
+    def test_elevator_sensors_do_not_report_a_state_class(self):
+        gateway = create_autospec(KocomGateway, instance=True, host="test", device_registry_id=None)
+        states = self.report("elevator_arrival")
+        direction, floor = [state for state in states if state.platform == Platform.SENSOR]
+        for state in (direction, floor):
+            self.assertIsNone(KocomSensor(gateway, state).state_class)
+
     def test_complete_ac_and_vent_commands_and_confirmation_predicates(self):
         cases = (
             (DeviceType.AIRCONDITIONER, 2, Platform.CLIMATE, "set_hvac", {"hvac_mode": "cool"}, "hvac_mode", "cool", "off", "aa5530bc0039020100001000000000000000380d0d"),
@@ -953,6 +977,26 @@ class FramingRegressionTests(unittest.TestCase):
                 self.assertEqual(packet, states[0]._packet)
                 controller.feed(b"")
                 self.assertEqual(1, len(states))
+
+    def test_frame_handling_failure_does_not_drop_following_frame_in_same_chunk(self):
+        controller, states = self.collect()
+        first = bytes.fromhex(_REPORTS["airquality_status"])
+        second = _thermostat_frame(23, 21).raw
+
+        def publish(state):
+            if state.key.sub_type == SubType.PM25:
+                raise ValueError("test frame handling failure")
+            states.append(state)
+
+        with (
+            patch.object(controller.gateway, "on_device_state", side_effect=publish),
+            self.assertLogs("custom_components.kocom_wallpad", level="ERROR") as logs,
+        ):
+            controller.feed(first + second)
+
+        self.assertIn(first.hex(), "\n".join(logs.output))
+        self.assertEqual([SubType.PM10], [s.key.sub_type for s in states if s._packet == first])
+        self.assertTrue(any(s._packet == second and s.platform == Platform.CLIMATE for s in states))
 
 
 class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
@@ -1125,6 +1169,35 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         if self.gateway._task_sender:
             await self.gateway.async_stop()
         gateway_module.AsyncConnection = self.old_connection
+
+    async def test_receive_task_handles_later_chunk_after_frame_handler_failure(self):
+        first = bytes.fromhex(_REPORTS["ac_on"])
+        second = _thermostat_frame(23, 21).raw
+        incoming: asyncio.Queue[bytes] = asyncio.Queue()
+        incoming.put_nowait(first)
+        incoming.put_nowait(second)
+        read_again = asyncio.Event()
+
+        async def recv(_nbytes, _timeout):
+            if incoming.empty():
+                read_again.set()
+            return await incoming.get()
+
+        with (
+            patch.object(self.connection, "recv", side_effect=recv),
+            patch.object(self.gateway.controller, "_handle_airconditioner", side_effect=ValueError("test")),
+        ):
+            reading = asyncio.create_task(self.gateway._read_loop())
+            waiting = asyncio.create_task(read_again.wait())
+            try:
+                await asyncio.wait((reading, waiting), timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                self.assertFalse(reading.done())
+                self.assertTrue(read_again.is_set())
+                self.assertTrue(self.gateway.is_device_state_confirmed(self._thermostat_state(1).key))
+            finally:
+                reading.cancel()
+                waiting.cancel()
+                await asyncio.gather(reading, waiting, return_exceptions=True)
 
     def _state(self, value=True):
         return DeviceState(
@@ -3830,6 +3903,155 @@ class SerialOpenRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(gateway.conn._is_connected())
         self.assertIsNone(gateway.conn._reader)
         self.assertIsNone(gateway.conn._writer)
+
+
+class SerialExceptionRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.connection = AsyncConnection("/test-only", None)
+        self.reader = create_autospec(asyncio.StreamReader, instance=True)
+        self.writer = create_autospec(asyncio.StreamWriter, instance=True)
+        self.open_serial = AsyncMock(return_value=(self.reader, self.writer))
+        patcher = patch("serialx.open_serial_connection", new=self.open_serial)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertTrue(await self.connection.open())
+
+    def assert_connection_closed(self) -> None:
+        self.assertFalse(self.connection._is_connected())
+        self.assertIsNone(self.connection._reader)
+        self.assertIsNone(self.connection._writer)
+
+    async def test_serial_open_exception_clears_connection_state(self):
+        self.open_serial.side_effect = serialx.SerialException("open failed")
+        self.assertFalse(await self.connection.open())
+        self.assert_connection_closed()
+
+    async def test_serial_read_exception_closes_connection(self):
+        self.reader.read.side_effect = serialx.SerialException("read failed")
+        self.assertEqual(b"", await self.connection.recv(512))
+        self.writer.close.assert_called_once()
+        self.assert_connection_closed()
+
+    async def test_serial_write_and_drain_exceptions_close_and_chain_as_oserror(self):
+        for operation in ("write", "drain"):
+            with self.subTest(operation=operation):
+                error = serialx.SerialException(operation)
+                writer = create_autospec(asyncio.StreamWriter, instance=True)
+                self.open_serial.return_value = (self.reader, writer)
+                self.assertTrue(await self.connection.open())
+                getattr(writer, operation).side_effect = error
+                with self.assertRaises(OSError) as caught:
+                    await self.connection.send(b"test")
+                self.assertIs(error, caught.exception.__cause__)
+                writer.close.assert_called_once()
+                self.assert_connection_closed()
+
+    async def test_serial_close_and_wait_closed_exceptions_do_not_escape(self):
+        for operation in ("close", "wait_closed"):
+            with self.subTest(operation=operation):
+                writer = create_autospec(asyncio.StreamWriter, instance=True)
+                self.open_serial.return_value = (self.reader, writer)
+                self.assertTrue(await self.connection.open())
+                getattr(writer, operation).side_effect = serialx.SerialException(operation)
+                await self.connection.close()
+                self.assert_connection_closed()
+
+    def start_sender(self, **entry_data: bool) -> tuple[KocomGateway, asyncio.Task]:
+        gateway = KocomGateway(create_autospec(HomeAssistant, instance=True),
+                               create_autospec(ConfigEntry, instance=True), "/test-only", None)
+        gateway.entry.data = types.MappingProxyType(entry_data)
+        gateway.conn = self.connection
+        gateway._sync_connection_availability()
+        idle = patch.object(gateway, "is_idle", return_value=True)
+        idle.start()
+        self.addCleanup(idle.stop)
+        gateway._task_sender = sender = asyncio.create_task(gateway._sender_loop())
+
+        async def stop():
+            if sender.done():
+                await asyncio.gather(sender, return_exceptions=True)
+                gateway._task_sender = None
+            await gateway.async_stop()
+
+        self.addAsyncCleanup(stop)
+        return gateway, sender
+
+    @staticmethod
+    def queue(gateway: KocomGateway, key: DeviceKey, action: str) -> asyncio.Future[bool]:
+        item = _CmdItem(key, action, {}, connection_generation=gateway._connection_generation)
+        gateway._tx_queue.put_nowait(item)
+        return item.future
+
+    async def test_status_query_serial_failure_rejects_old_work_but_serves_reconnect(self):
+        gateway, sender = self.start_sender()
+        room = DeviceKey(DeviceType.THERMOSTAT, 1, 0, SubType.NONE)
+        light = DeviceKey(DeviceType.LIGHT, 1, 0, SubType.NONE)
+        replacement = create_autospec(asyncio.StreamWriter, instance=True)
+
+        async def reconnect():
+            self.assert_connection_closed()
+            gateway._sync_connection_availability()
+            self.open_serial.return_value = (self.reader, replacement)
+            self.assertTrue(await self.connection.open())
+            gateway._sync_connection_availability()
+
+        self.writer.drain.side_effect = serialx.SerialException("status query failed")
+        self.writer.wait_closed.side_effect = reconnect
+        failed = self.queue(gateway, room, "status_query")
+        stale = self.queue(gateway, light, "turn_on")
+        await asyncio.wait((failed, sender), timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+        self.assertFalse(sender.done())
+        self.assertIs(False, await asyncio.wait_for(failed, 0.5))
+        self.assertIs(False, await asyncio.wait_for(stale, 0.5))
+        replacement.write.assert_not_called()
+        self.assertTrue(await asyncio.wait_for(self.queue(gateway, room, "status_query"), 0.5))
+        packet, _, _ = gateway.controller.generate_command(room, "status_query")
+        self.writer.write.assert_called_once_with(packet)
+        replacement.write.assert_called_once_with(packet)
+
+    async def test_cutoff_release_serial_failure_keeps_confirmed_light_successful(self):
+        gateway, _sender = self.start_sender(**{_RELEASE_OPTION: True})
+        light = DeviceKey(DeviceType.LIGHT, 1, 0, SubType.NONE)
+        gateway.on_device_state(DeviceState(_CUTOFF_KEY, Platform.BINARY_SENSOR, {}, False))
+
+        def acknowledge(packet):
+            if packet != _RELEASE_FRAME:
+                gateway.on_device_state(DeviceState(light, Platform.LIGHT, {}, True))
+
+        self.writer.write.side_effect = acknowledge
+        self.writer.drain.side_effect = (None, serialx.SerialException("cutoff release failed"))
+        with patch.object(gateway_module.asyncio, "sleep", new=AsyncMock()):
+            self.assertTrue(await asyncio.wait_for(gateway.async_send_action(light, "turn_on"), 0.5))
+        self.assertEqual(2, self.writer.write.call_count)
+        self.writer.write.assert_called_with(_RELEASE_FRAME)
+        self.assert_connection_closed()
+
+    async def test_serial_close_failure_during_send_cancellation_does_not_abort_shutdown(self):
+        gateway, sender = self.start_sender()
+        light = DeviceKey(DeviceType.LIGHT, 1, 0, SubType.NONE)
+        draining = asyncio.Event()
+
+        async def drain():
+            draining.set()
+            await asyncio.Future()
+
+        self.writer.drain.side_effect = drain
+        self.writer.close.side_effect = serialx.SerialException("close failed")
+        active = self.queue(gateway, light, "turn_on")
+        await asyncio.wait_for(draining.wait(), 0.5)
+        queued = self.queue(gateway, light, "turn_off")
+        pending = gateway._register_confirmation(light, lambda _state: False)
+
+        await asyncio.wait_for(gateway.async_stop(), 0.5)
+
+        with self.assertRaises(asyncio.CancelledError):
+            await sender
+        self.assertIs(False, active.result())
+        self.assertIs(False, queued.result())
+        self.assertIs(False, pending.future.result())
+        self.writer.close.assert_called_once()
+        self.writer.wait_closed.assert_not_awaited()
+        self.assert_connection_closed()
 
 
 if __name__ == "__main__":

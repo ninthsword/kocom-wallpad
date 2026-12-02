@@ -5,6 +5,7 @@ from __future__ import annotations
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
+    SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -54,6 +55,15 @@ class KocomSensor(KocomBaseEntity, SensorEntity):
     def __init__(self, gateway: KocomGateway, device: DeviceState) -> None:
         """Initialize the sensor."""
         super().__init__(gateway, device)
+        if self.device_class in (
+            SensorDeviceClass.TEMPERATURE,
+            SensorDeviceClass.HUMIDITY,
+            SensorDeviceClass.CO2,
+            SensorDeviceClass.PM10,
+            SensorDeviceClass.PM25,
+            SensorDeviceClass.VOLATILE_ORGANIC_COMPOUNDS,
+        ):
+            self._attr_state_class = SensorStateClass.MEASUREMENT
 
     @property
     # HA declares a cached descriptor; retain dynamic property semantics.
