@@ -53,6 +53,9 @@ def _run_real_ha_tests():
         CONF_BOILER_TARGET_HOLD,
         CONF_CUTOFF_RELEASE_AFTER_LIGHT,
         CONF_REPORT_WAIT,
+        CONF_VIRTUAL_GASVALVE_CUT_ON,
+        CONF_VIRTUAL_GASVALVE_CUT_RELAY,
+        CONF_VIRTUAL_GASVALVE_MASTER,
         DOMAIN,
     )
     from custom_components.kocom_wallpad.gateway import KocomGateway
@@ -61,18 +64,21 @@ def _run_real_ha_tests():
         CONF_BOILER_TARGET_HOLD, CONF_BOILER_POWER, CONF_BOILER_HEATING,
         CONF_BOILER_HEATING_STATE, CONF_BOILER_DHW,
     ]
+    virtual_fields = [CONF_VIRTUAL_GASVALVE_MASTER, CONF_VIRTUAL_GASVALVE_CUT_RELAY, CONF_VIRTUAL_GASVALVE_CUT_ON]
     connected_key = "connected_devices"
     device_labels = {
         "light": "조명", "outlet": "콘센트", "thermostat": "난방", "airconditioner": "에어컨",
-        "ventilation": "환기", "gasvalve": "가스밸브", "elevator": "엘리베이터",
-        "motion": "현관 움직임 감지기", "airquality": "공기질 센서",
+        "ventilation": "환기", "gasvalve": "가스밸브", "virtual_gasvalve": "가스밸브 가상 단말기",
+        "elevator": "엘리베이터", "motion": "현관 움직임 감지기", "airquality": "공기질 센서",
     }
-    device_kinds = list(device_labels)
+    device_options = list(device_labels)
+    # The virtual gas valve is an option but never part of the default selection.
+    device_kinds = [kind for kind in device_options if kind != "virtual_gasvalve"]
 
     def assert_device_selector(test, schema):
         selector = schema.schema[connected_key]
         test.assertEqual(
-            (device_kinds, True, "list", connected_key),
+            (device_options, True, "list", connected_key),
             tuple(selector.config[key] for key in ("options", "multiple", "mode", "translation_key")),
         )
 
@@ -111,13 +117,13 @@ def _run_real_ha_tests():
             schema = result.get("data_schema")
             assert schema is not None
             self.assertEqual(
-                ["host", "port", connected_key, CONF_CUTOFF_RELEASE_AFTER_LIGHT, *boiler_fields],
+                ["host", "port", connected_key, CONF_CUTOFF_RELEASE_AFTER_LIGHT, *boiler_fields, *virtual_fields],
                 list(map(str, schema.schema)),
             )
             assert_device_selector(self, schema)
             self.assertEqual(
                 {"host": "wallpad.example", "port": 8899, "cutoff_release_after_light": False,
-                 connected_key: device_kinds},
+                 connected_key: device_kinds, CONF_VIRTUAL_GASVALVE_CUT_ON: True},
                 schema({"host": "wallpad.example"}),
             )
 
@@ -148,6 +154,44 @@ def _run_real_ha_tests():
                 **initial, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False, connected_key: device_kinds,
                 CONF_BOILER_POWER: "sensor.boiler", CONF_BOILER_HEATING: "binary_sensor.heating",
                 CONF_BOILER_HEATING_STATE: "heating", CONF_BOILER_DHW: None,
+            }, result.get("data"))
+
+        async def test_virtual_gasvalve_setup_validates_and_stores_only_while_selected(self):
+            master, relay = CONF_VIRTUAL_GASVALVE_MASTER, CONF_VIRTUAL_GASVALVE_CUT_RELAY
+            selected = {"host": "wallpad.example", "port": 8899, connected_key: ["light", "virtual_gasvalve"]}
+            required = "virtual_gasvalve_switch_required"
+            for submission, errors in (
+                ({}, {master: required, relay: required}),
+                ({master: "", relay: None}, {master: required, relay: required}),
+                ({master: "switch.fire_breaker"}, {relay: required}),
+                ({master: "light.kitchen", relay: "switch.induction"}, {master: required}),
+                ({master: "switch.same", relay: "switch.same"}, {relay: "virtual_gasvalve_same_switch"}),
+                ({master: "switch.fire_breaker", relay: "switch.induction", connected_key: ["gasvalve", "virtual_gasvalve"]},
+                 {connected_key: "virtual_gasvalve_with_gasvalve"}),
+                ({master: "switch.fire_breaker", relay: "switch.induction", CONF_VIRTUAL_GASVALVE_CUT_ON: "false"},
+                 {CONF_VIRTUAL_GASVALVE_CUT_ON: "invalid_virtual_gasvalve_cut_on"}),
+            ):
+                with self.subTest(submission=submission):
+                    result = await self.flow.async_step_user({**selected, **submission})
+                    self.assertEqual(FlowResultType.FORM, result.get("type"))
+                    self.assertEqual(errors, result.get("errors"))
+            self.unique_id.assert_not_awaited()
+            result = await self.flow.async_step_user({
+                **selected, master: "switch.fire_breaker", relay: "switch.induction",
+            })
+            self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
+            self.assertEqual({
+                **selected, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False,
+                master: "switch.fire_breaker", relay: "switch.induction", CONF_VIRTUAL_GASVALVE_CUT_ON: True,
+            }, result.get("data"))
+            # Without the option the three values are never written.
+            result = await self.flow.async_step_user({
+                "host": "other.example", "port": 8899, master: "switch.fire_breaker",
+                relay: "switch.induction", CONF_VIRTUAL_GASVALVE_CUT_ON: False,
+            })
+            self.assertEqual({
+                "host": "other.example", "port": 8899, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False,
+                connected_key: device_kinds,
             }, result.get("data"))
 
         async def test_invalid_fields_do_not_set_unique_id(self):
@@ -186,7 +230,7 @@ def _run_real_ha_tests():
                     }
                     self.assertEqual({
                         "host": host, "port": port, "cutoff_release_after_light": None, connected_key: None,
-                        **dict.fromkeys(boiler_fields),
+                        **dict.fromkeys(boiler_fields), **dict.fromkeys(virtual_fields),
                     }, suggested)
 
         async def test_tcp_and_serial_keep_spelling_and_identity(self):
@@ -307,14 +351,15 @@ def _run_real_ha_tests():
             schema = form.get("data_schema")
             assert schema is not None
             self.assertEqual(
-                [connected_key, self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, *boiler_fields],
+                [connected_key, self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, *boiler_fields, *virtual_fields],
                 list(map(str, schema.schema)),
             )
             assert_device_selector(self, schema)
             self.assertEqual(
                 {connected_key: device_kinds if devices is None else devices,
                  self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report,
-                 CONF_BOILER_TARGET_HOLD: False, CONF_BOILER_HEATING_STATE: "heating"},
+                 CONF_BOILER_TARGET_HOLD: False, CONF_BOILER_HEATING_STATE: "heating",
+                 CONF_VIRTUAL_GASVALVE_CUT_ON: True},
                 {str(key): key.description["suggested_value"] for key in schema.schema if key.description},
             )
             self.assertEqual({}, schema({}))
@@ -445,6 +490,102 @@ def _run_real_ha_tests():
             result = await self.submit(form, {CONF_BOILER_TARGET_HOLD: False})
             self.assertEqual("reconfigure_successful", result.get("reason"))
             self.assertIs(False, self.entry.data[CONF_BOILER_TARGET_HOLD])
+
+        async def test_managed_virtual_gasvalve_reconfigure_writes_only_valid_selected_settings(self):
+            master, relay, cut_on = virtual_fields
+            original = dict(self.entry.data)
+            required = "virtual_gasvalve_switch_required"
+            selected = {connected_key: ["light", "virtual_gasvalve"]}
+            form = await self.open_reconfigure()
+            for submission, errors in (
+                (selected, {master: required, relay: required}),
+                ({**selected, master: "switch.same", relay: "switch.same"}, {relay: "virtual_gasvalve_same_switch"}),
+                ({connected_key: ["gasvalve", "virtual_gasvalve"], master: "switch.fire_breaker",
+                  relay: "switch.induction"}, {connected_key: "virtual_gasvalve_with_gasvalve"}),
+            ):
+                with self.subTest(submission=submission):
+                    form = await self.submit(form, submission)
+                    self.assertEqual(FlowResultType.FORM, form.get("type"))
+                    self.assertEqual(errors, form.get("errors"))
+                    self.assertEqual(original, self.entry.data)
+                    self.reload.assert_not_called()
+            result = await self.submit(form, {
+                **selected, master: "switch.fire_breaker", relay: "switch.induction", cut_on: False,
+            })
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertEqual(
+                {master: "switch.fire_breaker", relay: "switch.induction", cut_on: False},
+                {key: self.entry.data[key] for key in virtual_fields},
+            )
+            self.assertEqual(["light", "virtual_gasvalve"], self.entry.data[connected_key])
+            self.reload.assert_called_once_with(self.entry.entry_id)
+            self.assert_identity()
+
+            # The stored values are suggested again, and an unchanged form writes nothing.
+            self.reload.reset_mock()
+            with patch.object(self.manager, "async_update_entry", wraps=self.manager.async_update_entry) as update:
+                form = await self.open_reconfigure()
+                schema = form.get("data_schema")
+                assert schema is not None
+                suggested = {str(key): key.description["suggested_value"] for key in schema.schema if key.description}
+                self.assertEqual(
+                    {master: "switch.fire_breaker", relay: "switch.induction", cut_on: False},
+                    {key: suggested[key] for key in virtual_fields},
+                )
+                result = await self.submit(form, {})
+                self.assertEqual("reconfigure_successful", result.get("reason"))
+                update.assert_not_called()
+            self.reload.assert_not_called()
+
+            # A picker absent from a partial edit keeps its stored switch.
+            result = await self.submit(await self.open_reconfigure(), {relay: "switch.induction_2"})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertEqual("switch.fire_breaker", self.entry.data[master])
+            self.assertEqual("switch.induction_2", self.entry.data[relay])
+
+            # A picker present but emptied is a clear and writes nothing.
+            self.reload.reset_mock()
+            stored = dict(self.entry.data)
+            for emptied in ("", None):
+                with self.subTest(emptied=emptied):
+                    result = await self.flow.async_step_reconfigure({master: emptied})
+                    self.assertEqual({master: required}, result.get("errors"))
+                    self.assertEqual(stored, self.entry.data)
+            result = await self.flow.async_step_reconfigure({
+                master: "switch.fire_breaker", relay: "switch.induction_2", cut_on: 1,
+            })
+            self.assertEqual({cut_on: "invalid_virtual_gasvalve_cut_on"}, result.get("errors"))
+            self.assertEqual(stored, self.entry.data)
+            # A full form (it always carries the polarity and the device list) omits a
+            # cleared picker; the omitted switch is a field error, not the stored one.
+            for full_form in (
+                {relay: "switch.induction_2", cut_on: False},
+                {**selected, relay: "switch.induction_2"},
+            ):
+                with self.subTest(full_form=full_form):
+                    result = await self.flow.async_step_reconfigure(full_form)
+                    self.assertEqual({master: required}, result.get("errors"))
+                    self.assertEqual(stored, self.entry.data)
+            result = await self.flow.async_step_reconfigure({**selected, master: "switch.fire_breaker", cut_on: False})
+            self.assertEqual({relay: required}, result.get("errors"))
+            self.assertEqual(stored, self.entry.data)
+            self.reload.assert_not_called()
+
+            # A numeric stored polarity is replaced by a boolean on the next valid submission.
+            self.manager.async_update_entry(self.entry, data={**self.entry.data, cut_on: 1})
+            result = await self.submit(await self.open_reconfigure(), {})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertIs(True, self.entry.data[cut_on])
+            self.reload.reset_mock()
+
+            # Deselection removes the three keys and keeps everything else.
+            result = await self.submit(await self.open_reconfigure(), {connected_key: ["light"]})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertEqual(["light"], self.entry.data[connected_key])
+            for key in virtual_fields:
+                self.assertNotIn(key, self.entry.data)
+            self.reload.assert_called_once_with(self.entry.entry_id)
+            self.assert_identity()
 
         async def test_native_update_persists_settings_and_reloads_only_changes(self):
             for value in (True, True, False, False):

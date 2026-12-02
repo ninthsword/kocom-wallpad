@@ -408,6 +408,14 @@ class KocomController:
         if packet == self._cutoff_release_echo:
             return
 
+        # While selected, the virtual gas valve takes every wallpad frame to 2C rr,
+        # ahead of the echo filter; restored packets never reach it.
+        virtual = getattr(self.gateway, "virtual_gasvalve", None)
+        if virtual is not None and frame.dest[0] == 0x2C and frame.src == b"\x01\x00":
+            if not getattr(self.gateway, "_restore_mode", False):
+                virtual.on_wallpad_request(frame)
+            return
+
         device_type = frame.dev_type
         # A wallpad B-family request can be echoed as received data.
         if (

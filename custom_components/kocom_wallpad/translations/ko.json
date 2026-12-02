@@ -13,7 +13,10 @@
                     "boiler_power": "보일러 순간 소비 전력",
                     "boiler_heating": "보일러 난방 상태",
                     "boiler_heating_state": "난방 중 상태값",
-                    "boiler_dhw": "보일러 온수 사용 상태"
+                    "boiler_dhw": "보일러 온수 사용 상태",
+                    "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
+                    "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
+                    "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단"
                 },
                 "data_description": {
                     "host": "시리얼 통신인 경우 호스트에 입력하고 포트는 무시하세요.",
@@ -23,7 +26,10 @@
                     "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
                     "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
                     "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
-                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다."
+                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다.",
+                    "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
+                    "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
+                    "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다."
                 }
             },
             "reconfigure": {
@@ -37,7 +43,10 @@
                     "boiler_power": "보일러 순간 소비 전력",
                     "boiler_heating": "보일러 난방 상태",
                     "boiler_heating_state": "난방 중 상태값",
-                    "boiler_dhw": "보일러 온수 사용 상태"
+                    "boiler_dhw": "보일러 온수 사용 상태",
+                    "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
+                    "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
+                    "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단"
                 },
                 "data_description": {
                     "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
@@ -48,7 +57,10 @@
                     "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
                     "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
                     "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
-                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다."
+                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다.",
+                    "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
+                    "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
+                    "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다."
                 }
             }
         },
@@ -69,7 +81,11 @@
             "invalid_boiler_source": "이 항목에 맞는 센서 엔티티를 선택하세요.",
             "duplicate_boiler_source": "각 항목에서 서로 다른 엔티티를 선택하세요.",
             "invalid_boiler_heating_state": "센서가 난방 중에 보고하는 유효한 상태값을 입력하세요.",
-            "boiler_dhw_required": "상태 센서를 사용하려면 온수 사용을 감지하는 이진 센서가 필요합니다."
+            "boiler_dhw_required": "상태 센서를 사용하려면 온수 사용을 감지하는 이진 센서가 필요합니다.",
+            "virtual_gasvalve_with_gasvalve": "가스밸브 가상 단말기는 가스밸브와 함께 선택할 수 없습니다.",
+            "virtual_gasvalve_switch_required": "가스밸브 가상 단말기에 사용할 스위치 엔티티를 선택하세요.",
+            "virtual_gasvalve_same_switch": "차단기 릴레이와 인덕션 차단 릴레이는 서로 다른 엔티티로 선택하세요.",
+            "invalid_virtual_gasvalve_cut_on": "차단 릴레이의 차단 방향을 켜짐 또는 꺼짐으로 선택하세요."
         }
     },
     "selector": {
@@ -81,6 +97,7 @@
                 "airconditioner": "에어컨",
                 "ventilation": "환기",
                 "gasvalve": "가스밸브",
+                "virtual_gasvalve": "가스밸브 가상 단말기",
                 "elevator": "엘리베이터",
                 "motion": "현관 움직임 감지기",
                 "airquality": "공기질 센서"

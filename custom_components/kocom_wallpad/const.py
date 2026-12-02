@@ -33,6 +33,13 @@ CONF_BOILER_POWER = "boiler_power"
 CONF_BOILER_HEATING = "boiler_heating"
 CONF_BOILER_HEATING_STATE = "boiler_heating_state"
 CONF_BOILER_DHW = "boiler_dhw"
+VIRTUAL_GASVALVE = "virtual_gasvalve"
+CONF_VIRTUAL_GASVALVE_MASTER = "virtual_gasvalve_master"
+CONF_VIRTUAL_GASVALVE_CUT_RELAY = "virtual_gasvalve_cut_relay"
+CONF_VIRTUAL_GASVALVE_CUT_ON = "virtual_gasvalve_cut_on"
+VIRTUAL_GASVALVE_FIELDS = (
+    CONF_VIRTUAL_GASVALVE_MASTER, CONF_VIRTUAL_GASVALVE_CUT_RELAY, CONF_VIRTUAL_GASVALVE_CUT_ON,
+)
 
 DEFAULT_TCP_PORT = 8899
 RECV_POLL_SEC = 0.05  # 50ms polling
@@ -112,15 +119,20 @@ DEVICE_KIND_BY_TYPE = {
 }
 # Storage order is defined by the identifiers above, not by device codes or labels.
 CONNECTED_DEVICE_KINDS = tuple(dict.fromkeys(DEVICE_KIND_BY_TYPE.values()))
+# The virtual gas valve is an option after the real one, never part of the default selection.
+CONNECTED_DEVICE_OPTIONS = tuple(
+    option for kind in CONNECTED_DEVICE_KINDS
+    for option in ((kind, VIRTUAL_GASVALVE) if kind == "gasvalve" else (kind,))
+)
 
 
 def normalize_connected_devices(value: object) -> list[str]:
     """Return only known identifiers in storage order, without duplicates."""
-    return [kind for kind in CONNECTED_DEVICE_KINDS if kind in value] if isinstance(value, list) else []
+    return [kind for kind in CONNECTED_DEVICE_OPTIONS if kind in value] if isinstance(value, list) else []
 
 
 def connected_devices(data: object) -> list[str]:
-    """Read the effective selection, defaulting to all kinds for legacy entries."""
+    """Read the effective selection, defaulting to the real kinds for legacy entries."""
     kinds = normalize_connected_devices(data.get(CONF_CONNECTED_DEVICES)) if isinstance(data, Mapping) else []
     return kinds or list(CONNECTED_DEVICE_KINDS)
 

@@ -30,18 +30,25 @@ from .const import (
     CONF_CONNECTED_DEVICES,
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
     CONF_REPORT_WAIT,
+    CONF_VIRTUAL_GASVALVE_CUT_ON,
+    CONF_VIRTUAL_GASVALVE_CUT_RELAY,
+    CONF_VIRTUAL_GASVALVE_MASTER,
     CONNECTED_DEVICE_KINDS,
+    CONNECTED_DEVICE_OPTIONS,
     DEFAULT_TCP_PORT,
     DOMAIN,
     REPORT_WAIT_RANGE,
+    VIRTUAL_GASVALVE,
+    VIRTUAL_GASVALVE_FIELDS,
     connected_devices,
     normalize_connected_devices,
     thermostat_wait_value,
     thermostat_waits,
 )
+from .virtual_gasvalve import is_switch_entity
 
 _CONNECTED_DEVICES_SELECTOR = SelectSelector(SelectSelectorConfig(
-    options=list(CONNECTED_DEVICE_KINDS),
+    options=list(CONNECTED_DEVICE_OPTIONS),
     multiple=True,
     mode=SelectSelectorMode.LIST,
     translation_key=CONF_CONNECTED_DEVICES,
@@ -60,6 +67,37 @@ _BOILER_FORM = {
     vol.Optional(CONF_BOILER_HEATING_STATE): str,
     vol.Optional(CONF_BOILER_DHW): EntitySelector(EntitySelectorConfig(domain="binary_sensor")),
 }
+_VIRTUAL_GASVALVE_FORM = {
+    vol.Optional(CONF_VIRTUAL_GASVALVE_MASTER): EntitySelector(EntitySelectorConfig(domain="switch")),
+    vol.Optional(CONF_VIRTUAL_GASVALVE_CUT_RELAY): EntitySelector(EntitySelectorConfig(domain="switch")),
+}
+
+
+def _virtual_gasvalve_settings(
+    values: dict[str, Any], devices: list[str], errors: dict[str, str]
+) -> dict[str, Any]:
+    """Validate the virtual gas valve fields; return what to store (nothing when deselected)."""
+    if VIRTUAL_GASVALVE not in devices:
+        return {}
+    if "gasvalve" in devices:
+        errors[CONF_CONNECTED_DEVICES] = "virtual_gasvalve_with_gasvalve"
+    master = values.get(CONF_VIRTUAL_GASVALVE_MASTER)
+    cut_relay = values.get(CONF_VIRTUAL_GASVALVE_CUT_RELAY)
+    cut_on = values.get(CONF_VIRTUAL_GASVALVE_CUT_ON, True)
+    # An emptied picker (None or "") counts as missing.
+    if not is_switch_entity(master):
+        errors[CONF_VIRTUAL_GASVALVE_MASTER] = "virtual_gasvalve_switch_required"
+    if not is_switch_entity(cut_relay):
+        errors[CONF_VIRTUAL_GASVALVE_CUT_RELAY] = "virtual_gasvalve_switch_required"
+    elif master == cut_relay:
+        errors[CONF_VIRTUAL_GASVALVE_CUT_RELAY] = "virtual_gasvalve_same_switch"
+    if type(cut_on) is not bool:
+        errors[CONF_VIRTUAL_GASVALVE_CUT_ON] = "invalid_virtual_gasvalve_cut_on"
+    return {
+        CONF_VIRTUAL_GASVALVE_MASTER: master,
+        CONF_VIRTUAL_GASVALVE_CUT_RELAY: cut_relay,
+        CONF_VIRTUAL_GASVALVE_CUT_ON: cut_on,
+    }
 
 
 class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -113,6 +151,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors[CONF_PORT] = "invalid_port"
 
             boiler = self._boiler_settings(user_input, errors)
+            virtual = _virtual_gasvalve_settings(user_input, devices, errors)
             if not errors:
                 await self.async_set_unique_id(host)
                 self._abort_if_unique_id_configured()
@@ -125,6 +164,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_CONNECTED_DEVICES: devices,
                         CONF_CUTOFF_RELEASE_AFTER_LIGHT: cutoff_release,
                         **(boiler if CONF_BOILER_TARGET_HOLD in user_input else {}),
+                        **virtual,
                     }
                 )
 
@@ -135,6 +175,8 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             vol.Required(CONF_CONNECTED_DEVICES, default=list(CONNECTED_DEVICE_KINDS)): _CONNECTED_DEVICES_SELECTOR,
             vol.Required(CONF_CUTOFF_RELEASE_AFTER_LIGHT, default=False): bool,
             **_BOILER_FORM,
+            **_VIRTUAL_GASVALVE_FORM,
+            vol.Optional(CONF_VIRTUAL_GASVALVE_CUT_ON, default=True): bool,
         }))
         if user_input is not None:
             # Show the rejected values again so the user corrects them instead of retyping both.
@@ -172,7 +214,22 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             key: value for key, value in boiler_current.items()
             if key not in boiler_errors and isinstance(value, str)
         }
-        values = {**current, **boiler_suggestions, CONF_BOILER_TARGET_HOLD: current_boiler_enabled}
+        stored_virtual = {key: entry.data[key] for key in VIRTUAL_GASVALVE_FIELDS if key in entry.data}
+        stored_cut_on = stored_virtual.get(CONF_VIRTUAL_GASVALVE_CUT_ON)
+        if CONF_VIRTUAL_GASVALVE_CUT_ON in stored_virtual and type(stored_cut_on) is not bool:
+            malformed.add(CONF_VIRTUAL_GASVALVE_CUT_ON)
+        # A picker absent from a submission keeps its stored switch (partial edit).
+        virtual_suggestions: dict[str, Any] = {
+            key: value for key, value in stored_virtual.items()
+            if key != CONF_VIRTUAL_GASVALVE_CUT_ON and is_switch_entity(value)
+        }
+        virtual_suggestions[CONF_VIRTUAL_GASVALVE_CUT_ON] = (
+            stored_cut_on if type(stored_cut_on) is bool else True
+        )
+        values = {
+            **current, **boiler_suggestions, **virtual_suggestions,
+            CONF_BOILER_TARGET_HOLD: current_boiler_enabled,
+        }
         values.setdefault(CONF_BOILER_HEATING_STATE, DEFAULT_HEATING_STATE)
         if user_input is not None:
             if user_input.get(CONF_BOILER_TARGET_HOLD) is True:
@@ -180,6 +237,12 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                 values.update({key: None for key in (
                     CONF_BOILER_POWER, CONF_BOILER_HEATING, CONF_BOILER_DHW,
                 )})
+            submitted_devices = user_input.get(CONF_CONNECTED_DEVICES)
+            if CONF_VIRTUAL_GASVALVE_CUT_ON in user_input or (
+                isinstance(submitted_devices, list) and VIRTUAL_GASVALVE in submitted_devices
+            ):
+                # A full form omits a cleared entity picker, so it starts from no switch.
+                values.update({CONF_VIRTUAL_GASVALVE_MASTER: None, CONF_VIRTUAL_GASVALVE_CUT_RELAY: None})
             values.update(user_input)
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -198,7 +261,10 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             elif ack is not None and report < ack:
                 errors[CONF_REPORT_WAIT] = "report_wait_shorter_than_ack_wait"
             boiler = self._boiler_settings(values, errors)
+            virtual = _virtual_gasvalve_settings(values, devices, errors)
             if not errors:
+                # Native equality treats a numeric polarity as equal to a boolean one.
+                virtual_changed = virtual != stored_virtual or CONF_VIRTUAL_GASVALVE_CUT_ON in malformed
                 boiler_changed = any(
                     boiler_current.get(key, False if key == CONF_BOILER_TARGET_HOLD else None) != value
                     for key, value in boiler.items()
@@ -209,12 +275,25 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_ACK_WAIT: ack,
                     CONF_REPORT_WAIT: report,
                 }
-                if not malformed and not boiler_changed and updates == current:
+                if not malformed and not boiler_changed and not virtual_changed and updates == current:
                     return self.async_abort(reason="reconfigure_successful")
                 if devices == selected and CONF_CONNECTED_DEVICES not in malformed:
                     updates.pop(CONF_CONNECTED_DEVICES)
                 if boiler_changed or boiler_errors:
                     updates.update(boiler)
+                if virtual_changed:
+                    updates.update(virtual)
+                if removed := set(stored_virtual) - set(virtual):
+                    # Deselection removes the stored keys, which a merge cannot do.
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        data={
+                            **{key: value for key, value in entry.data.items()
+                               if key not in malformed and key not in removed},
+                            **updates,
+                        },
+                        reload_even_if_entry_is_unchanged=False,
+                    )
                 # Native equality treats numeric 0/1 as booleans. Remove
                 # malformed equivalents if the native merge would skip the write.
                 if malformed and all(entry.data.get(key) == value for key, value in updates.items()):
@@ -237,6 +316,8 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                 mode=NumberSelectorMode.BOX, step=0.5, unit_of_measurement="s",
             )),
             **_BOILER_FORM,
+            **_VIRTUAL_GASVALVE_FORM,
+            vol.Optional(CONF_VIRTUAL_GASVALVE_CUT_ON): bool,
         }))
         schema = self.add_suggested_values_to_schema(schema, values)
         return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=errors)

@@ -8,7 +8,7 @@ import pytest
 from homeassistant.components.fan import FanEntityFeature
 from homeassistant.config_entries import ConfigEntryState, ConfigFlowContext
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, State
+from homeassistant.core import HomeAssistant, ServiceCall, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform as ep
@@ -254,6 +254,233 @@ async def test_reconfigure_keeps_deselected_lighting_rows_without_restoring_or_r
             send.assert_not_awaited()
         finally:
             assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+GAS_CLOSE_REQUEST = bytes.fromhex("aa5530bc002c0001000200000000000000001b0d0d")
+GAS_CLOSE_ANSWER_OPEN = bytes.fromhex(
+    "aa5530dc0001002c000200000000000000003b0d0d"  # acknowledgement DC, close
+    "aa5530bc0001002c000100000000000000001a0d0d"  # report BC, open
+)
+GAS_REPORT_CLOSED = bytes.fromhex("aa5530bc0001002c000200000000000000001b0d0d")
+
+
+def _synthetic_switch_services(hass: HomeAssistant) -> list[tuple[str, str]]:
+    """Register switch services whose turn_on/turn_off change the synthetic entities' states."""
+    calls: list[tuple[str, str]] = []
+
+    def register(service: str, value: str) -> None:
+        async def handle(call: ServiceCall) -> None:
+            entity_ids = call.data["entity_id"]
+            for entity_id in [entity_ids] if isinstance(entity_ids, str) else entity_ids:
+                calls.append((service, entity_id))
+                hass.states.async_set(entity_id, value)
+
+        hass.services.async_register("switch", service, handle)
+
+    register("turn_off", "off")
+    register("turn_on", "on")
+    return calls
+
+
+def _virtual_connection_patches(sent: list[bytes]):
+    async def send(_connection, data):
+        sent.append(data)
+        return len(data)
+
+    async def recv(_connection, _nbytes, timeout=0.05):
+        await asyncio.sleep(timeout)
+        return b""
+
+    return (
+        patch.object(AsyncConnection, "open", new=AsyncMock(return_value=True)),
+        patch.object(AsyncConnection, "close", new=AsyncMock()),
+        patch.object(AsyncConnection, "_is_connected", return_value=True),
+        patch.object(AsyncConnection, "idle_since", return_value=99.0),
+        patch.object(AsyncConnection, "recv", recv),
+        patch.object(AsyncConnection, "send", send),
+    )
+
+
+async def _settle(hass: HomeAssistant) -> None:
+    for _ in range(3):
+        await hass.async_block_till_done()
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselection(hass: HomeAssistant) -> None:
+    host = "wallpad.invalid"
+    master, relay = "switch.synthetic_fire_breaker", "switch.synthetic_induction_cut"
+    virtual_keys = ("virtual_gasvalve_master", "virtual_gasvalve_cut_relay", "virtual_gasvalve_cut_on")
+    hass.states.async_set(master, "on")
+    hass.states.async_set(relay, "off")
+    entry = MockConfigEntry(domain=DOMAIN, data={
+        "host": host, "port": 8899, "connected_devices": ["light", "virtual_gasvalve"],
+        "virtual_gasvalve_master": master, "virtual_gasvalve_cut_relay": relay,
+        "virtual_gasvalve_cut_on": True,
+    })
+    entry.add_to_hass(hass)
+    sent: list[bytes] = []
+    opened, closed, connected, idle, recv, send = _virtual_connection_patches(sent)
+
+    async def settle():
+        await _settle(hass)
+
+    with opened, closed, connected as connected, idle, recv, send:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        try:
+            await settle()
+            # Synthetic switch services that change the switches replace the platform's ones.
+            calls = _synthetic_switch_services(hass)
+            gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+            by_identifier = {
+                identifier: device
+                for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+                for identifier in device.identifiers
+            }
+            parent = by_identifier[(DOMAIN, host)]
+            virtual = by_identifier[(DOMAIN, f"virtual_gasvalve:{host}")]
+            assert virtual.name == "가스밸브 가상 단말기" and virtual.via_device_id == parent.id
+            registry = er.async_get(hass)
+            entity_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"virtual_gasvalve:{host}")
+            assert entity_id is not None
+            row = registry.async_get(entity_id)
+            assert row is not None and row.device_id == virtual.id
+
+            def sensor() -> State:
+                state = hass.states.get(entity_id)
+                assert state is not None
+                return state
+
+            assert sensor().state == "on" and sensor().attributes["device_class"] == "opening"
+            # Availability follows the switches, not the bus.
+            connected.return_value = False
+            gateway._sync_connection_availability()
+            await settle()
+            assert sensor().state == "on"
+            connected.return_value = True
+            gateway._sync_connection_availability()
+            hass.states.async_set(master, "off")
+            await settle()
+            assert sensor().state == "off"
+            hass.states.async_set(master, "unavailable")
+            await settle()
+            assert sensor().state == "unavailable"
+            hass.states.async_set(relay, "on")
+            await settle()
+            assert sensor().state == "off"
+            hass.states.async_set(master, "on")
+            hass.states.async_set(relay, "off")
+            await settle()
+            assert sensor().state == "on"
+
+            sent.clear()
+            gateway.controller.feed(GAS_CLOSE_REQUEST)
+            await settle()
+            assert sorted(calls) == [("turn_off", master), ("turn_on", relay)]
+            assert hass.states.get(master).state == "off"  # type: ignore[union-attr]
+            assert hass.states.get(relay).state == "on"  # type: ignore[union-attr]
+            # The sensor follows the switches the close changed, and the change is reported.
+            assert sensor().state == "off"
+            assert sent == [GAS_CLOSE_ANSWER_OPEN, GAS_REPORT_CLOSED]
+
+            # Reset both switches to their non-cut states, then deselect and reload.
+            hass.states.async_set(master, "on")
+            hass.states.async_set(relay, "off")
+            await settle()
+            assert sensor().state == "on"
+            flow = await hass.config_entries.flow.async_init(
+                DOMAIN, context=ConfigFlowContext(source="reconfigure", entry_id=entry.entry_id),
+            )
+            result = await hass.config_entries.flow.async_configure(flow["flow_id"], {
+                "connected_devices": ["light"],
+            })
+            assert result.get("reason") == "reconfigure_successful"
+            await settle()
+            reloaded: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+            assert reloaded is not gateway and reloaded.virtual_gasvalve is None
+            assert all(key not in entry.data for key in virtual_keys)
+            calls.clear()
+            sent.clear()
+            reloaded.controller.feed(GAS_CLOSE_REQUEST)
+            hass.states.async_set(master, "off")
+            await settle()
+            assert calls == [] and sent == []
+            retained = registry.async_get(entity_id)
+            assert retained is not None and retained.id == row.id
+            provided = {
+                provided_id for platform in ep.async_get_platforms(hass, DOMAIN)
+                for provided_id in platform.entities
+            }
+            assert entity_id not in provided
+        finally:
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_two_entries_update_only_their_own_virtual_gasvalve_sensor(hass: HomeAssistant) -> None:
+    switches = {
+        "first.invalid": ("switch.synthetic_first_breaker", "switch.synthetic_first_cut"),
+        "second.invalid": ("switch.synthetic_second_breaker", "switch.synthetic_second_cut"),
+    }
+    entries = []
+    for host, (master, relay) in switches.items():
+        hass.states.async_set(master, "on")
+        hass.states.async_set(relay, "off")
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=host, data={
+            "host": host, "port": 8899, "connected_devices": ["light", "virtual_gasvalve"],
+            "virtual_gasvalve_master": master, "virtual_gasvalve_cut_relay": relay,
+            "virtual_gasvalve_cut_on": True,
+        })
+        entry.add_to_hass(hass)
+        entries.append(entry)
+    sent: list[bytes] = []
+    opened, closed, connected, idle, recv, send = _virtual_connection_patches(sent)
+    with opened, closed, connected, idle, recv, send:
+        # Setting up the domain loads both entries.
+        assert await hass.config_entries.async_setup(entries[0].entry_id)
+        try:
+            await _settle(hass)
+            assert all(entry.state is ConfigEntryState.LOADED for entry in entries)
+            registry = er.async_get(hass)
+            entity_ids = {
+                host: registry.async_get_entity_id("binary_sensor", DOMAIN, f"virtual_gasvalve:{host}")
+                for host in switches
+            }
+            # The two real binary-sensor entities, observed through their state writes.
+            sensors = {
+                entity.entity_id: entity for platform in ep.async_get_platforms(hass, DOMAIN)
+                if platform.domain == "binary_sensor"
+                for entity in platform.entities.values()
+                if entity.entity_id in entity_ids.values()
+            }
+            assert set(sensors) == set(entity_ids.values())
+            writes: dict[str, int] = dict.fromkeys(sensors, 0)
+            for entity_id, entity in sensors.items():
+                original = entity.async_write_ha_state
+
+                def counted(entity_id=entity_id, original=original) -> None:
+                    writes[entity_id] += 1
+                    original()
+
+                entity.async_write_ha_state = counted  # type: ignore[method-assign]
+            first, second = entity_ids["first.invalid"], entity_ids["second.invalid"]
+            assert first is not None and second is not None
+            hass.states.async_set(switches["first.invalid"][0], "off")
+            await _settle(hass)
+            assert hass.states.get(first).state == "off"  # type: ignore[union-attr]
+            assert hass.states.get(second).state == "on"  # type: ignore[union-attr]
+            assert writes == {first: 1, second: 0}
+            hass.states.async_set(switches["second.invalid"][1], "on")
+            await _settle(hass)
+            assert hass.states.get(first).state == "off"  # type: ignore[union-attr]
+            assert hass.states.get(second).state == "off"  # type: ignore[union-attr]
+            assert writes == {first: 1, second: 1}
+        finally:
+            for entry in entries:
+                assert await hass.config_entries.async_unload(entry.entry_id)
+            await hass.async_block_till_done()
 
 
 @pytest.mark.asyncio

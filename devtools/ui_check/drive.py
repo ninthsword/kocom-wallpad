@@ -28,7 +28,14 @@ CURRENT_TEMPERATURE = re.compile(r"현재 온도: ?20 ?°C")
 ENTITY_COUNT = 19
 LISTED_ENTITIES = ("엘리베이터 0-0", "움직임 감지기(현관) 0-0", "환기 0-0", "환기 CO2 0-0", "에어컨 2-0", "일괄소등 255-0")
 CONNECTED_DEVICES = "연결된 장치"
-DEVICE_LABELS = ("조명", "콘센트", "난방", "에어컨", "환기", "가스밸브", "엘리베이터", "현관 움직임 감지기", "공기질 센서")
+VIRTUAL_GASVALVE = "가스밸브 가상 단말기"
+DEVICE_LABELS = (
+    "조명", "콘센트", "난방", "에어컨", "환기", "가스밸브", VIRTUAL_GASVALVE, "엘리베이터", "현관 움직임 감지기", "공기질 센서",
+)
+VIRTUAL_MASTER = "자동소화장치 연동 차단기 릴레이"
+VIRTUAL_CUT_RELAY = "인덕션 차단 릴레이"
+VIRTUAL_CUT_ON = "차단 릴레이가 켜지면 차단"
+VIRTUAL_WITH_GASVALVE = "가스밸브 가상 단말기는 가스밸브와 함께 선택할 수 없습니다."
 CONNECTED_DEVICE_LABEL = re.compile(r"^\s*" + re.escape(CONNECTED_DEVICES))
 NO_CONNECTED_DEVICES = "연결된 장치를 하나 이상 선택하세요."
 VENTILATION_KEY = "7-0_0-0"
@@ -172,7 +179,8 @@ def accept_http_config(page: Page) -> None:
 
 def keyboard_reach(page: Page, target: Locator, *, reverse: bool = False) -> None:
     """Reach a native control through the dialog's keyboard order."""
-    for _ in range(25):
+    # The settings form holds five entity pickers; a wrap around the whole dialog stays in bounds.
+    for _ in range(40):
         page.keyboard.press("Shift+Tab" if reverse else "Tab")
         if target.evaluate("element => element.matches(':focus')"):
             expect(target).to_be_focused()
@@ -234,7 +242,10 @@ def connected_device_field(flow: Locator, *, ventilation: bool = True) -> Locato
     expect(checkboxes).to_have_count(len(DEVICE_LABELS))
     for index, label in enumerate(DEVICE_LABELS):
         expect(checkboxes.nth(index)).to_have_accessible_name(label)
-        expect(checkboxes.nth(index)).to_be_checked(checked=ventilation or label != "환기")
+        # The virtual gas valve is never part of the default selection.
+        expect(checkboxes.nth(index)).to_be_checked(
+            checked=label != VIRTUAL_GASVALVE and (ventilation or label != "환기")
+        )
     return field
 
 
@@ -347,7 +358,7 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
             raise StepError("reconfigure: connected devices should be the first field")
         dialog = page.get_by_role("dialog").filter(visible=True).last
         contained_focus(dialog, "entry")
-        expect(flow.locator("ha-entity-picker")).to_have_count(3)
+        expect(flow.locator("ha-entity-picker")).to_have_count(5)
         expect(flow.get_by_role("spinbutton")).to_have_count(2)
         kept(ack, ack_value, ACK_WAIT, "reconfigure")
         kept(report, report_value, REPORT_WAIT, "reconfigure")
@@ -508,13 +519,33 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
     dialog, _trigger = open_settings()
     boxes = connected_device_field(flow).get_by_role("checkbox")
     # The checkbox's check icon intercepts pointer clicks, so options toggle by keyboard.
-    for box in boxes.all():
-        box.press("Space")
+    for box, label in zip(boxes.all(), DEVICE_LABELS, strict=True):
+        if label != VIRTUAL_GASVALVE:
+            box.press("Space")
         expect(box).not_to_be_checked()
     submit(dialog)
     see(flow.get_by_text(NO_CONNECTED_DEVICES, exact=True), NO_CONNECTED_DEVICES, "empty device selection")
     for box in boxes.all():
         expect(box).not_to_be_checked()
+    flow.get_by_role("button", name="닫기", exact=True).click()
+    expect(dialog).not_to_be_visible()
+
+    # The virtual gas valve shows its three fields and refuses the real gas valve beside it.
+    dialog, _trigger = open_settings()
+    virtual = connected_device_field(flow).get_by_role("checkbox").nth(DEVICE_LABELS.index(VIRTUAL_GASVALVE))
+    virtual.press("Space")
+    expect(virtual).to_be_checked()
+    for label in (VIRTUAL_MASTER, VIRTUAL_CUT_RELAY):
+        see(flow.locator("ha-entity-picker").filter(has_text=label), label, "virtual gas valve fields")
+    cut_on = flow.get_by_role("checkbox", name=VIRTUAL_CUT_ON)
+    see(cut_on, VIRTUAL_CUT_ON, "virtual gas valve fields")
+    expect(cut_on).to_be_checked()
+    submit(dialog)
+    combination = flow.get_by_text(VIRTUAL_WITH_GASVALVE, exact=True)
+    see(combination, VIRTUAL_WITH_GASVALVE, "virtual gas valve with gas valve")
+    expect(virtual).to_be_checked()
+    combination.filter(visible=True).first.scroll_into_view_if_needed()
+    shots.take(page, "19-reconfigure-virtual-gasvalve-error-1440")
     flow.get_by_role("button", name="닫기", exact=True).click()
     expect(dialog).not_to_be_visible()
 
