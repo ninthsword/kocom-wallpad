@@ -237,10 +237,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                 values.update({key: None for key in (
                     CONF_BOILER_POWER, CONF_BOILER_HEATING, CONF_BOILER_DHW,
                 )})
-            submitted_devices = user_input.get(CONF_CONNECTED_DEVICES)
-            if CONF_VIRTUAL_GASVALVE_CUT_ON in user_input or (
-                isinstance(submitted_devices, list) and VIRTUAL_GASVALVE in submitted_devices
-            ):
+            if CONF_CONNECTED_DEVICES in user_input and CONF_VIRTUAL_GASVALVE_CUT_ON in user_input:
                 # A full form omits a cleared entity picker, so it starts from no switch.
                 values.update({CONF_VIRTUAL_GASVALVE_MASTER: None, CONF_VIRTUAL_GASVALVE_CUT_RELAY: None})
             values.update(user_input)
