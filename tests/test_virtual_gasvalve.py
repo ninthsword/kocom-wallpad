@@ -12,7 +12,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import test_control_path_safety as offline
-from test_thermostat_bus import _LIGHT, _frame
+from test_thermostat_bus import _LIGHT, _frame, _room
 
 # isort: split
 # The offline fixtures install the Home Assistant shims before these imports.
@@ -325,6 +325,61 @@ class VirtualGasValveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(True, light.result())
         self.assertEqual(0x0E, self.connection.sent[-1][5])
 
+    async def test_answer_passes_an_integration_query_hold_that_blocks_an_ordinary_command(self) -> None:
+        self.gw = self._start({**SETTINGS, "connected_devices": ["light", "thermostat", "virtual_gasvalve"]},
+                              host="query-hold")
+        await self._settle_initial_report()
+        query_packet = _frame(1, command=QUERY, from_wallpad=True)
+
+        def confirm(packet: bytes) -> None:
+            if packet == query_packet:
+                self.gw.controller.feed(_frame(1, code=0xDC, command=QUERY))
+            elif packet[5] == 0x0E:
+                self.gw.on_device_state(DeviceState(_LIGHT, Platform.LIGHT, {}, packet[10] == 255))
+
+        self.connection.on_send = confirm
+        query = asyncio.create_task(self.gw._async_send_status_query(_room(1), self.gw._connection_generation))
+        await self._advance()
+        self.assertIs(True, query.result())
+        self.assertEqual([query_packet], self.connection.sent)
+        self.assertIsNone(self.gw._active_item)
+        hold = self.gw._thermostat_writes[1]
+        self.connection.sent.clear()
+
+        with patch.object(self.gw, "_async_wait_to_write", wraps=self.gw._async_wait_to_write) as admit:
+            light = asyncio.create_task(self.gw.async_send_action(_LIGHT, "turn_on"))
+            await self._advance()
+            admit.assert_awaited_once()
+        self.assertEqual([], self.connection.sent)
+        item = self.gw._active_item
+        assert item is not None
+        self.assertEqual(_LIGHT, item.key)
+
+        def assert_held() -> None:
+            self.assertIs(hold, self.gw._thermostat_writes[1])
+            self.assertEqual("report", hold.hold)
+            self.assertLess(self.now, hold.started_at + self.gw.report_wait)
+            self.assertEqual({}, self.gw._pending_reports)
+            self.assertTrue(self.gw.is_idle())
+            self.assertIs(item, self.gw._active_item)
+            self.assertFalse(light.done())
+
+        assert_held()
+        self.gw.controller.feed(_request(0xBC, QUERY))
+        reply = _from_valve(0xDC, 0, QUERY) + _report(0, True)
+        self.assertEqual([reply], self.connection.sent)
+        assert_held()
+        await self._advance(0.02)
+        self.assertEqual([reply], self.connection.sent)
+        assert_held()
+
+        self.gw.controller.feed(_frame(1))
+        await self._advance(0.02)
+        self.assertIsNone(hold.hold)
+        self.assertIs(True, light.result())
+        self.assertEqual(2, len(self.connection.sent))
+        self.assertEqual(0x0E, self.connection.sent[1][5])
+
     # G4 -----------------------------------------------------------------
 
     async def test_close_issues_safe_direction_calls_and_skips_targets_already_reached(self) -> None:
@@ -436,6 +491,23 @@ class VirtualGasValveTests(unittest.IsolatedAsyncioTestCase):
         await self._advance(5.0)
         self.assertEqual(2, self.services.await_count)
 
+    async def test_close_does_not_retry_when_a_switch_call_returns_without_a_state_change(self) -> None:
+        await self._settle_initial_report()
+        self.services.return_value = None
+        self.gw.controller.feed(_request(0xBC, CLOSE))
+        await self._advance()
+        expected = [("turn_off", MASTER), ("turn_on", RELAY)]
+        self.assertEqual(expected, self._service_calls())
+
+        for _ in range(5):
+            await self._advance(1.0)
+        master = self.states.get(MASTER)
+        assert master is not None
+        self.assertEqual("on", master.state)
+        self.assertEqual(expected, self._service_calls())
+        self.assertEqual(2, self.services.call_count)
+        self.assertEqual([], self._records(logging.WARNING, ""))
+
     # G5 -----------------------------------------------------------------
 
     async def test_state_changes_queue_stateless_reports_read_at_write_time(self) -> None:
@@ -522,6 +594,60 @@ class VirtualGasValveTests(unittest.IsolatedAsyncioTestCase):
         self._set("on", "off")
         self._changed()
         self.assertTrue(self.gw._tx_queue.empty())
+
+    async def test_reconnect_rejects_the_old_report_already_waiting_for_admission(self) -> None:
+        await self._settle_initial_report()
+        self.connection.idle = False
+        self._set("off", "off")
+        self._changed()
+        deadline = self.now + self.gw._write_budget()
+        with patch.object(self.gw, "_async_wait_to_write", wraps=self.gw._async_wait_to_write) as admit:
+            await self._advance()
+            admit.assert_awaited_once()
+        old = self.gw._active_item
+        assert old is not None
+        self.assertEqual(gateway._VIRTUAL_GASVALVE_REPORT, old.action)
+        self.assertEqual(self.gw._connection_generation, old.connection_generation)
+        self.assertTrue(self.gw._tx_queue.empty())
+        self.assertFalse(self.gw.is_idle())
+        self.assertFalse(old.future.done())
+
+        self.connection.connected = False
+        self.gw._sync_connection_availability()
+        self.assertFalse(self.gw.is_transport_available())
+        self.connection.connected = True
+        self.gw._sync_connection_availability()
+        self.assertTrue(self.gw.is_transport_available())
+        self.assertIs(old, self.gw._active_item)
+        self.assertFalse(old.future.done())
+        self.assertNotEqual(old.connection_generation, self.gw._connection_generation)
+        self.assertEqual(1, self.gw._tx_queue.qsize())
+        self.assertEqual([], self.connection.sent)
+
+        handoffs: list[gateway._CmdItem | None] = []
+        self.connection.on_send = lambda _packet: handoffs.append(self.gw._active_item)
+        self.connection.idle = True
+        await self._advance(0.02)
+        self.assertLess(self.now, deadline)
+        self.assertIs(False, old.future.result())
+        self.assertEqual([_report(0, False)], self.connection.sent)
+        self.assertEqual(1, len(handoffs))
+        replacement = handoffs[0]
+        assert replacement is not None
+        self.assertIsNot(old, replacement)
+        self.assertEqual(self.gw._connection_generation, replacement.connection_generation)
+        self.assertIs(True, replacement.future.result())
+
+    async def test_reconnect_reports_the_same_state_again_without_a_switch_change(self) -> None:
+        await self._advance()
+        self.assertEqual([_report(0, True)], self.connection.sent)
+        self.connection.connected = False
+        self.gw._sync_connection_availability()
+        await self._advance()
+        self.connection.connected = True
+        self.gw._sync_connection_availability()
+        await self._advance()
+        self.assertEqual([_report(0, True), _report(0, True)], self.connection.sent)
 
     async def test_admission_deadline_and_failed_write_drop_the_item_and_sender_continues(self) -> None:
         await self._settle_initial_report()

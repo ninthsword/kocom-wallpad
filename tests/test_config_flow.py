@@ -558,21 +558,39 @@ def _run_real_ha_tests():
             self.assertEqual(stored, self.entry.data)
             # A full form (it always carries the polarity and the device list) omits a
             # cleared picker; the omitted switch is a field error, not the stored one.
-            for full_form in (
-                {relay: "switch.induction_2", cut_on: False},
-                {**selected, relay: "switch.induction_2"},
-            ):
-                with self.subTest(full_form=full_form):
-                    result = await self.flow.async_step_reconfigure(full_form)
-                    self.assertEqual({master: required}, result.get("errors"))
-                    self.assertEqual(stored, self.entry.data)
-            result = await self.flow.async_step_reconfigure({**selected, master: "switch.fire_breaker", cut_on: False})
-            self.assertEqual({relay: required}, result.get("errors"))
-            self.assertEqual(stored, self.entry.data)
+            with patch.object(self.manager, "async_update_entry", wraps=self.manager.async_update_entry) as update:
+                for omitted, picker in (
+                    (master, {relay: "switch.induction_2"}),
+                    (relay, {master: "switch.fire_breaker"}),
+                ):
+                    full_form = {**selected, **picker, cut_on: False}
+                    with self.subTest(full_form=full_form):
+                        result = await self.flow.async_step_reconfigure(full_form)
+                        self.assertEqual({omitted: required}, result.get("errors"))
+                        self.assertEqual(stored, self.entry.data)
+                update.assert_not_called()
             self.reload.assert_not_called()
 
+            for partial_edit in (
+                {connected_key: ["light", "outlet", "virtual_gasvalve"]},
+                {cut_on: True},
+            ):
+                with self.subTest(partial_edit=partial_edit):
+                    self.reload.reset_mock()
+                    result = await self.submit(await self.open_reconfigure(), partial_edit)
+                    self.assertEqual("reconfigure_successful", result.get("reason"))
+                    stored.update(partial_edit)
+                    self.assertEqual(stored, self.entry.data)
+                    self.assertIs(stored[cut_on], self.entry.data[cut_on])
+                    self.reload.assert_called_once_with(self.entry.entry_id)
+
             # A numeric stored polarity is replaced by a boolean on the next valid submission.
+            self.manager.async_update_entry(self.entry, data={
+                key: value for key, value in self.entry.data.items() if key != cut_on
+            })
             self.manager.async_update_entry(self.entry, data={**self.entry.data, cut_on: 1})
+            self.assertIs(type(self.entry.data[cut_on]), int)
+            self.assertEqual(1, self.entry.data[cut_on])
             result = await self.submit(await self.open_reconfigure(), {})
             self.assertEqual("reconfigure_successful", result.get("reason"))
             self.assertIs(True, self.entry.data[cut_on])

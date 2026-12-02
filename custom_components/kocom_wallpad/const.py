@@ -59,6 +59,8 @@ TRANSPORT_CLOSE_TIMEOUT = 2.0
 BOOTSTRAP_REQUERY_INTERVAL = 60.0  # Seconds between re-asks of a thermostat still unknown in a session
 THERMOSTAT_REFRESH_INTERVAL = 120.0  # Seconds between confirmed-room freshness sweeps
 THERMOSTAT_STALE_AFTER = 120.0  # Accepted live primary report age before a refresh
+THERMOSTAT_UNANSWERED_MIN_QUERIES = 2
+THERMOSTAT_UNANSWERED_AFTER = 600.0  # Seconds since the first unanswered write started
 CHANGE_SOURCE_WINDOW_SEC = 2.0  # Frames this long before a thermostat report decide its change source
 EVENT_THERMOSTAT_CHANGED = f"{DOMAIN}_thermostat_changed"
 
