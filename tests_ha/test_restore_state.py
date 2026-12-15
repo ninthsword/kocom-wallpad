@@ -4,14 +4,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
+from _ha_test_compat import (
+    MockConfigEntry,
+    mock_restore_cache_with_extra_data,
+)
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import restore_state
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    mock_restore_cache_with_extra_data,
-)
 
 from custom_components.kocom_wallpad.const import DOMAIN, DeviceType, SubType
 from custom_components.kocom_wallpad.gateway import KocomGateway
@@ -194,8 +194,10 @@ async def test_registry_loop_restores_packets_without_confirming_live_state(
         (State(entities[2].entity_id, "unknown"), {"device_storage": {"ignored": True}}),
     ])
     cache = restore_state.async_get(hass)
-    lookup = Mock(side_effect=cache.last_states.get)
-    store = cache if accessor_mode == "legacy" else SimpleNamespace(async_get_stored_state=lookup)
+    last_states = {item.state.entity_id: item for item in cache.async_get_stored_states()}
+    lookup = Mock(side_effect=getattr(cache, "async_get_stored_state", last_states.get))
+    legacy = cache if hasattr(cache, "last_states") else SimpleNamespace(last_states=last_states)
+    store = legacy if accessor_mode == "legacy" else SimpleNamespace(async_get_stored_state=lookup)
     gateway = KocomGateway(hass, entry, "wallpad.invalid", 8899)
 
     with (

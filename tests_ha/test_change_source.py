@@ -10,13 +10,13 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _ha_test_compat import MockConfigEntry, MockUser
 from homeassistant.components.climate.const import PRESET_AWAY, PRESET_NONE, HVACMode
 from homeassistant.const import Platform
 from homeassistant.core import Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.translation import async_get_translations
-from pytest_homeassistant_custom_component.common import MockConfigEntry, MockUser
 
 from custom_components.kocom_wallpad import controller as kocom_controller
 from custom_components.kocom_wallpad import logbook as kocom_logbook

@@ -5,6 +5,10 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
+from _ha_test_compat import (
+    MockConfigEntry,
+    mock_restore_cache_with_extra_data,
+)
 from homeassistant.components.fan import FanEntityFeature
 from homeassistant.config_entries import ConfigEntryState, ConfigFlowContext
 from homeassistant.const import Platform
@@ -13,10 +17,6 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform as ep
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    mock_restore_cache_with_extra_data,
-)
 
 from custom_components.kocom_wallpad import async_setup_entry
 from custom_components.kocom_wallpad import controller as controller_module
@@ -61,6 +61,8 @@ async def test_gateway_registry_identity_and_reload(hass):
         assert entry.state is ConfigEntryState.LOADED
         gateway = hass.data[DOMAIN][entry.entry_id]
         info = KocomLight(gateway, device).device_info
+        if info is not None and not isinstance(info, dict):
+            info = info.as_dict()
         assert info is not None and info.get("via_device_id") == parent.id
         assert "via_device" not in info
         assert info.get("connections") == {("wallpad.invalid", unique_id)}

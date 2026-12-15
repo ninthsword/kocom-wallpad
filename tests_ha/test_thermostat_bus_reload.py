@@ -4,10 +4,10 @@ import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _ha_test_compat import MockConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.kocom_wallpad import const
 from custom_components.kocom_wallpad.gateway import KocomGateway

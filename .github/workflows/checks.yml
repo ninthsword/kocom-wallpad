@@ -177,3 +177,49 @@ jobs:
         run: .venv-ha2026.11/bin/python -B -m unittest discover -s tests -v
       - name: Lint compatibility sources
         run: .venv-ha2026.11/bin/ruff check --no-cache custom_components tests tests_ha
+
+  home-assistant-2026-12:
+    name: Home Assistant 2026.12.2 compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.14.7'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install locked compatibility dependencies
+        run: |
+          python -m pip install uv==0.12.5
+          uv venv --python 3.14.7 .venv-ha2026.12
+          uv pip sync --python .venv-ha2026.12/bin/python --require-hashes requirements-ha2026.12.lock
+          npm ci --prefix devtools/pyright --ignore-scripts --no-audit --no-fund
+      - name: Check installed core and test plugin versions
+        run: |
+          .venv-ha2026.12/bin/python -B - <<'PYTHON'
+          from importlib.metadata import PackageNotFoundError, version
+
+          assert version("homeassistant") == "2026.12.2"
+          assert version("pytest-homeassistant") == "2026.12.2"
+          try:
+              version("pytest-homeassistant-custom-component")
+          except PackageNotFoundError:
+              pass
+          else:
+              raise AssertionError("Unexpected legacy Home Assistant test plugin")
+          PYTHON
+      - name: Check compatibility types
+        run: |
+          devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.12/bin/python
+          devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.12/bin/python tests_ha/*.py
+      - name: Run offline and real Home Assistant tests in separate processes
+        run: |
+          .venv-ha2026.12/bin/python -B -m unittest discover -s tests -v
+          .venv-ha2026.12/bin/python -B -m pytest -p no:cacheprovider -p no:respx --disable-socket --allow-unix-socket -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function tests_ha
+      - name: Lint compatibility sources
+        run: .venv-ha2026.12/bin/ruff check --no-cache custom_components tests tests_ha

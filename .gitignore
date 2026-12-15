@@ -183,4 +183,6 @@ cython_debug/
 **/__pycache__/
 /.ruff_cache/
 /.venv-ha2026.10/
+/.venv-ha2026.11/
+/.venv-ha2026.12/
 /.venv-ui/

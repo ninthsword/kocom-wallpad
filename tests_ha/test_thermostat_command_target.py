@@ -7,15 +7,15 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from _ha_test_compat import (
+    MockConfigEntry,
+    mock_restore_cache_with_extra_data,
+)
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import restore_state
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    mock_restore_cache_with_extra_data,
-)
 
 from custom_components.kocom_wallpad.const import DOMAIN, DeviceType, SubType
 from custom_components.kocom_wallpad.gateway import KocomGateway
