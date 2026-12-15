@@ -1,6 +1,11 @@
 {
     "domain": "kocom_wallpad",
     "name": "Kocom Wallpad",
+    "categories": [
+        "hubs_protocols",
+        "climate",
+        "lighting"
+    ],
     "codeowners": [
         "@ninthsword"
     ],

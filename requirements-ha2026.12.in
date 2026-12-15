@@ -1,0 +1,4 @@
+serialx==1.11.0
+ruff==0.16.4
+pytest-homeassistant==2026.12.2
+homeassistant==2026.12.2
