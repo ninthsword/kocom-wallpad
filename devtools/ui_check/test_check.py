@@ -131,6 +131,12 @@ def integration_frames(lines: list[str]) -> list[str]:
     return [line for line in lines if INTEGRATION_FILE in line]
 
 
+class TemperatureTextTest(unittest.TestCase):
+    def test_temperature_spacing(self):
+        for space in ("", " ", "\u00a0", "\u202f"):
+            self.assertRegex(f"현재 온도:{space}20{space}°C", drive.CURRENT_TEMPERATURE)
+
+
 class ScanLogTest(unittest.TestCase):
     def test_reports_integration_error_critical_and_frame(self) -> None:
         lines = [INTEGRATION_ERROR, INTEGRATION_CRITICAL, "Traceback (most recent call last):", INTEGRATION_FRAME]

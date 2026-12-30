@@ -6,6 +6,7 @@
 try:
     from pytest_homeassistant import common
 except ImportError:
+    # Only local legacy environments still use this plugin.
     from pytest_homeassistant_custom_component import common
 
 MockConfigEntry = common.MockConfigEntry
