@@ -1,15 +1,16 @@
-# Home Assistant UI check (devtools/ui_check): the HA 2026.10 test stack, HA's own frontend
+# Home Assistant UI check (devtools/ui_check): the HA 2026.12.4 test stack, HA's own frontend
 # and the packages of the integrations HA loads by default, plus Playwright and serialx.
 serialx==1.11.0
-pytest-homeassistant-custom-component==0.13.370
-homeassistant==2026.10.0
-home-assistant-frontend==20260930.2
+pytest-homeassistant==2026.12.4
+homeassistant==2026.12.4
+home-assistant-frontend==20261125.7
+aiohasupervisor==0.11.0
 gazetteer-matcher==1.1.0
-hassil==3.12.1
-home-assistant-intents==2026.10.6
+hassil==3.13.1
+home-assistant-intents==2026.12.1
 PyTurboJPEG==1.8.3
 ha-ffmpeg==3.2.2
-infrared-protocols==10.1.0
+infrared-protocols==10.9.0
 rf-protocols==4.3.0
 mutagen==1.48.1
 pymicro-vad==1.0.1

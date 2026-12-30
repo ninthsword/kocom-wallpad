@@ -24,7 +24,7 @@ THERMOSTAT = "KOCOM THERMOSTAT"
 DEVICES = (PARENT, THERMOSTAT, "KOCOM AIRCONDITIONER", "KOCOM", "KOCOM AIRQUALITY", "KOCOM LIGHT")
 THERMOSTAT_ENTITIES = ("난방 0-0", "난방 1-0", "보일러 오류코드 0-0", "보일러 오류코드 1-0")
 # The captured thermostat reports carry a current temperature of 20 degrees (wallpad.py).
-CURRENT_TEMPERATURE = re.compile(r"현재 온도: ?20 ?°C")
+CURRENT_TEMPERATURE = re.compile(r"현재 온도:\s*20\s*°C")
 ENTITY_COUNT = 19
 LISTED_ENTITIES = ("엘리베이터 0-0", "움직임 감지기(현관) 0-0", "환기 0-0", "환기 CO2 0-0", "에어컨 2-0", "일괄소등 255-0")
 CONNECTED_DEVICES = "연결된 장치"
@@ -167,7 +167,7 @@ class Shots:
 
 
 def accept_http_config(page: Page) -> None:
-    """Confirm HA 2026.10's new-HTTP-settings dialog when it appears; skip it otherwise."""
+    """Confirm HA's new-HTTP-settings dialog when it appears; skip it otherwise."""
     title = page.get_by_text("새 HTTP 서버 구성 확인")
     try:
         title.wait_for(timeout=8000)
