@@ -874,6 +874,29 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway._async_refresh_stale_thermostats()
         self._assert_unanswered_warnings("1번 방")
 
+    async def test_other_room_report_during_query_drain(self) -> None:
+        await self._write_bootstrap_query(2)
+        self.gateway._warned_thermostat_rooms.add(2)
+        drain = asyncio.Event()
+
+        async def blocked_send(packet: bytes) -> int:
+            await drain.wait()
+            return len(packet)
+
+        with patch.object(self.connection, "send", blocked_send):
+            query = self._query(1)
+            await self._advance(1.0)
+            self.assertEqual(1, self.gateway._pending_thermostat_query_room)
+            self._report(2)
+            drain.set()
+            await self._advance()
+            self._assert_result(query)
+
+        counts = self.gateway._unanswered_thermostat_queries
+        self.assertEqual(1, counts[1][1])
+        self.assertNotIn(2, counts)
+        self.assertNotIn(2, self.gateway._warned_thermostat_rooms)
+
     async def test_live_report_clears_earlier_query_and_invalidates_draining_write(self) -> None:
         await self._write_bootstrap_query(1)
         drain = asyncio.Event()
@@ -1059,6 +1082,10 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
             ["난방 상태 보고 진단 중 오류가 발생했습니다"],
             self._records(logging.ERROR, "난방 상태 보고 진단"),
         )
+
+        record = next(r for r in self.logs.records if "난방 상태 보고 진단" in r.getMessage())
+        assert record.exc_info is not None
+        self.assertIsInstance(record.exc_info[1], RuntimeError)
 
     async def test_diagnostic_accounting_errors_do_not_escape_send_or_receive(self) -> None:
         with patch.object(self.gateway, "_unanswered_thermostat_queries") as counts:
