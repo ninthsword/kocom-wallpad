@@ -584,20 +584,31 @@ def _run_real_ha_tests():
                     self.assertIs(stored[cut_on], self.entry.data[cut_on])
                     self.reload.assert_called_once_with(self.entry.entry_id)
 
-            # A numeric stored polarity is replaced by a boolean on the next valid submission.
-            self.manager.async_update_entry(self.entry, data={
-                key: value for key, value in self.entry.data.items() if key != cut_on
-            })
-            self.manager.async_update_entry(self.entry, data={**self.entry.data, cut_on: 1})
-            self.assertIs(type(self.entry.data[cut_on]), int)
-            self.assertEqual(1, self.entry.data[cut_on])
-            result = await self.submit(await self.open_reconfigure(), {})
-            self.assertEqual("reconfigure_successful", result.get("reason"))
-            self.assertIs(True, self.entry.data[cut_on])
-            self.reload.reset_mock()
+            for repair in (True, False, None):
+                # HA treats True and 1 as equal, so remove the field before corrupting it.
+                self.manager.async_update_entry(self.entry, data={
+                    key: value for key, value in self.entry.data.items() if key != cut_on
+                })
+                self.manager.async_update_entry(self.entry, data={**self.entry.data, cut_on: 1})
+                self.reload.reset_mock()
+                before = dict(self.entry.data)
+                form = await self.submit(await self.open_reconfigure(), {})
+                self.assertEqual({cut_on: "invalid_virtual_gasvalve_cut_on"}, form.get("errors"))
+                schema = form.get("data_schema")
+                assert schema is not None
+                self.assertIs(True, next(k.description["suggested_value"] for k in schema.schema
+                                         if str(k) == cut_on))
+                self.assertEqual(before, self.entry.data)
+                self.assertIs(type(self.entry.data[cut_on]), int)
+                self.reload.assert_not_called()
+                if repair is not None:
+                    result = await self.submit(form, {cut_on: repair})
+                    self.assertEqual("reconfigure_successful", result.get("reason"))
+                    self.assertIs(repair, self.entry.data[cut_on])
+                    self.reload.assert_called_once_with(self.entry.entry_id)
 
             # Deselection removes the three keys and keeps everything else.
-            result = await self.submit(await self.open_reconfigure(), {connected_key: ["light"]})
+            result = await self.submit(form, {connected_key: ["light"]})
             self.assertEqual("reconfigure_successful", result.get("reason"))
             self.assertEqual(["light"], self.entry.data[connected_key])
             for key in virtual_fields:

@@ -241,6 +241,11 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                 # A full form omits a cleared entity picker, so it starts from no switch.
                 values.update({CONF_VIRTUAL_GASVALVE_MASTER: None, CONF_VIRTUAL_GASVALVE_CUT_RELAY: None})
             values.update(user_input)
+        suggestions = values.copy()
+        if CONF_VIRTUAL_GASVALVE_CUT_ON in malformed:
+            suggestions[CONF_VIRTUAL_GASVALVE_CUT_ON] = True
+            if user_input is not None and CONF_VIRTUAL_GASVALVE_CUT_ON not in user_input:
+                values[CONF_VIRTUAL_GASVALVE_CUT_ON] = stored_cut_on
         errors: dict[str, str] = {}
         if user_input is not None:
             devices = normalize_connected_devices(values[CONF_CONNECTED_DEVICES])
@@ -316,5 +321,5 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             **_VIRTUAL_GASVALVE_FORM,
             vol.Optional(CONF_VIRTUAL_GASVALVE_CUT_ON): bool,
         }))
-        schema = self.add_suggested_values_to_schema(schema, values)
+        schema = self.add_suggested_values_to_schema(schema, suggestions)
         return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=errors)
