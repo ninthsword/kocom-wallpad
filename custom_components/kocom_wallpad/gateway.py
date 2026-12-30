@@ -42,6 +42,7 @@ from .const import (
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
     DEVICE_KIND_BY_TYPE,
     DOMAIN,
+    ELEVATOR_CALL_POLL_TIMEOUT_SEC,
     IDLE_GAP_SEC,
     LOGGER,
     RECV_POLL_SEC,
@@ -315,6 +316,7 @@ class KocomGateway:
         self._pendings: list[_PendingWaiter] = []
         self._last_rx_monotonic: float = 0.0
         self._last_tx_monotonic: float = 0.0
+        self._elevator_call_polls: dict[int, tuple[asyncio.TimerHandle, bytes]] = {}
         self._restore_mode: bool = False
         self._force_register_uid: str | None = None
         self._live_device_keys: set[tuple[int, int, int, int]] = set()
@@ -365,6 +367,7 @@ class KocomGateway:
 
     async def async_stop(self, event: Event | None = None) -> None:
         self._stopping = True
+        self._cancel_elevator_call_polls()
         if self.virtual_gasvalve is not None:
             await self.virtual_gasvalve.async_stop()
         if self._boiler_unsubscribe is not None:
@@ -1209,12 +1212,52 @@ class KocomGateway:
         """Return whether this device reported state in the current connection."""
         return key.key in self._live_device_keys
 
+    def on_elevator_call_poll(self, room: int, raw: bytes) -> None:
+        if (self._stopping or self._restore_mode or not self.conn._is_connected()
+                or not self._is_device_selected(DeviceType.ELEVATOR)):
+            return
+        self.cancel_elevator_call_poll(room)
+        timer = asyncio.get_running_loop().call_later(
+            ELEVATOR_CALL_POLL_TIMEOUT_SEC, self._expire_elevator_call_poll, room
+        )
+        self._elevator_call_polls[room] = timer, raw
+
+    def cancel_elevator_call_poll(self, room: int) -> None:
+        pending = self._elevator_call_polls.pop(room, None)
+        if pending:
+            pending[0].cancel()
+
+    def _cancel_elevator_call_polls(self) -> None:
+        for timer, _ in self._elevator_call_polls.values():
+            timer.cancel()
+        self._elevator_call_polls.clear()
+
+    def _expire_elevator_call_poll(self, room: int) -> None:
+        timer, raw = self._elevator_call_polls.pop(room)
+        if self._stopping or not self.conn._is_connected():
+            return
+        loop = asyncio.get_running_loop()
+        if loop.time() < timer.when():
+            # asyncio may run a timer up to one clock resolution early.
+            timer = loop.call_at(timer.when(), self._expire_elevator_call_poll, room)
+            self._elevator_call_polls[room] = timer, raw
+            return
+        # Silence ends only the call session. Preserve the poll for restoration.
+        for subtype, platform, state in (
+            (SubType.NONE, Platform.SWITCH, False),
+            (SubType.DIRECTION, Platform.SENSOR, "unknown"),
+        ):
+            dev = DeviceState(DeviceKey(DeviceType.ELEVATOR, room, 0, subtype), platform, {}, state)
+            dev._packet = raw
+            self.on_device_state(dev)
+
     def _sync_connection_availability(self) -> None:
         """Refresh existing entities only when connection availability changes."""
         connected = self.conn._is_connected()
         if connected == self._connection_available:
             return
         self._connection_generation += 1
+        self._cancel_elevator_call_polls()
         self._resolve_pending(False)
         self._clear_thermostat_bus()
         self.controller.clear_change_record()
@@ -1286,7 +1329,7 @@ class KocomGateway:
                 self._warn_overdue_thermostat_rooms()
         except Exception:
             with contextlib.suppress(Exception):
-                LOGGER.error("난방 상태 보고 진단 중 오류가 발생했습니다")
+                LOGGER.exception("난방 상태 보고 진단 중 오류가 발생했습니다")
         generation = self._connection_generation
         for dev in self.registry.all_by_platform(Platform.CLIMATE):
             if not self._is_bootstrap_session(generation):
@@ -1446,10 +1489,10 @@ class KocomGateway:
 
     @callback
     def async_signal_device_updated(self, unique_id: str) -> str:
-        return f"{DOMAIN}_updated_{unique_id}"
+        return f"{DOMAIN}_updated_{self.host}_{unique_id}"
 
     def async_signal_target_updated(self, unique_id: str) -> str:
-        return f"{DOMAIN}_target_updated_{unique_id}"
+        return f"{DOMAIN}_target_updated_{self.host}_{unique_id}"
 
     def get_devices_from_platform(self, platform: Platform) -> list[DeviceState]:
         return self.registry.all_by_platform(platform)

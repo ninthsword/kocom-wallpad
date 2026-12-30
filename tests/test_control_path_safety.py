@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import inspect
 import itertools
 import json
+import socket
 import sys
 import types
 import unittest
@@ -2153,6 +2155,51 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TransportSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_socket_timeout_closes_reader(self):
+        connection = AsyncConnection("test", 1)
+        connection._reader = asyncio.StreamReader()
+        connection._reader.set_exception(TimeoutError(errno.ETIMEDOUT, "Connection timed out"))
+        connection._connected = True
+        with self.assertLogs(gateway_module.LOGGER, "WARNING") as logs:
+            self.assertEqual(b"", await connection.recv(512))
+        self.assertIn("수신에 실패했습니다", logs.output[0])
+        self.assertFalse(connection._is_connected())
+        self.assertIsNone(connection._reader)
+
+    async def test_tcp_keepalive_on_loopback(self):
+        server = await asyncio.start_server(lambda _, writer: writer.close(), "127.0.0.1", 0)
+        async with server:
+            connection = AsyncConnection("127.0.0.1", server.sockets[0].getsockname()[1])
+            self.assertTrue(await connection.open())
+            try:
+                assert connection._writer is not None
+                sock = connection._writer.get_extra_info("socket")
+                self.assertEqual(1, sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+                for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10),
+                                    ("TCP_KEEPCNT", 3), ("TCP_USER_TIMEOUT", 60000)):
+                    if hasattr(socket, name):
+                        self.assertEqual(value, sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, name)))
+            finally:
+                await connection.close()
+
+    async def test_optional_socket_options_and_serial_isolation(self):
+        sock = Mock()
+        sock.setsockopt.side_effect = OSError("unsupported")
+        for port, extra in ((1, None), (1, sock), (None, sock)):
+            writer = Mock(wait_closed=AsyncMock())
+            writer.get_extra_info.return_value = extra
+            connection = AsyncConnection("test", port)
+            opener = "asyncio.open_connection" if port else "serialx.open_serial_connection"
+            with patch(opener, new=AsyncMock(return_value=(asyncio.StreamReader(), writer))):
+                self.assertTrue(await connection.open())
+            if port is None:
+                writer.get_extra_info.assert_not_called()
+            elif extra is not None:
+                self.assertEqual(1 + sum(hasattr(socket, name) for name in (
+                    "TCP_KEEPIDLE", "TCP_KEEPINTVL", "TCP_KEEPCNT", "TCP_USER_TIMEOUT",
+                )), sock.setsockopt.call_count)
+            await connection.close()
+
     async def test_open_failure_is_single_attempt_not_recursive(self):
         connection = AsyncConnection("host", 1234)
         with patch("asyncio.open_connection", side_effect=OSError("offline")) as open_connection:
@@ -3555,13 +3602,11 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    async def restore_saved(self, packet: bytes) -> KocomGateway:
+    async def restore_saved(self, packet: bytes | None) -> KocomGateway:
         self.gateway.entry.entry_id = "entry"
-        self.gateway._restore_mode = True
-        try:
-            self.gateway.controller.feed(packet)
-        finally:
-            self.gateway._restore_mode = False
+        if packet is not None:
+            with patch.object(self.gateway, "_restore_mode", True):
+                self.gateway.controller.feed(packet)
         source = self.gateway.registry.get(self.key)
         assert source is not None
         entity = KocomSwitch(self.gateway, source)
@@ -3587,6 +3632,124 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fresh.is_device_state_confirmed(self.key))
         self.assertTrue(fresh._tx_queue.empty())
         return fresh
+
+    poll = bytes.fromhex("aa5530bc0044000100010300000000000000350d0d")
+    direction = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.DIRECTION)
+    floor = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.FLOOR)
+
+    def assert_call(self, active: bool, direction: str):
+        self.assertIs(active, self.device(self.gateway, self.key).state)
+        self.assertEqual(direction, self.device(self.gateway, self.direction).state)
+
+    async def test_interleaved_elevator_reports_and_polls(self):
+        feed = self.gateway.controller.feed
+        feed(bytes.fromhex("aa5530dc0001004400010000000000000000520d0d"))
+        self.assert_call(True, "called")
+        feed(self.poll)
+        self.assert_call(True, "called")
+        feed(bytes.fromhex("aa5530bc0001004400000131320000000000950d0d"))
+        self.assert_call(True, "downward")
+        floor = self.device(self.gateway, self.floor)
+        self.assertEqual("12", floor.state)
+        feed(self.poll)
+        self.assert_call(True, "downward")
+        self.assertIs(floor, self.device(self.gateway, self.floor))
+        timer, _ = self.gateway._elevator_call_polls[0]
+        feed(self.arrival)
+        self.assert_call(False, "arrival")
+        self.assertTrue(timer.cancelled())
+
+    async def test_motion_cancels_expiry_and_stale_direction_is_ignored(self):
+        feed = self.gateway.controller.feed
+        feed(self.poll)
+        timer, _ = self.gateway._elevator_call_polls[0]
+        feed(bytes.fromhex(_REPORTS["elevator_down"]))
+        self.assertTrue(timer.cancelled())
+        await asyncio.sleep(3.05)
+        self.assert_call(True, "downward")
+        self.gateway._live_device_keys.clear()
+        feed(self.poll)
+        self.assert_call(True, "called")
+        await self.gateway.async_stop()
+
+    async def test_poll_expiry_is_restorable_and_cannot_confirm_call(self):
+        gateway = self.gateway
+        _, predicate, _ = gateway.controller.generate_command(self.key, "turn_on")
+        waiter = gateway._register_confirmation(self.key, predicate)
+        gateway.controller.feed(self.poll)
+        self.assert_call(True, "called")
+        self.assertIsNone(gateway.registry.get(self.floor))
+        first, _ = gateway._elevator_call_polls[0]
+        last = bytes.fromhex("aa5530bd0044000100010300000000000000360d0d")
+        loop = asyncio.get_running_loop()
+        before = loop.time()
+        gateway.controller.feed(last)
+        self.assertTrue(first.cancelled())
+        timer, _ = gateway._elevator_call_polls[0]
+        self.assertAlmostEqual(3, timer.when() - before, delta=0.1)
+        await asyncio.sleep(3.05)
+        self.assert_call(False, "unknown")
+        self.assertFalse(gateway._elevator_call_polls)
+        for key in (self.key, self.direction):
+            self.assertEqual(last, self.device(gateway, key)._packet)
+        self.assertFalse(waiter.future.done())
+        gateway._resolve_pending(False)
+        fresh = await self.restore_saved(None)
+        self.assertFalse(fresh._elevator_call_polls)
+        switch = KocomSwitch(fresh, self.device(fresh, self.key))
+        self.assertTrue(switch.available)
+        self.assertIsNone(switch.is_on)
+        with patch.object(fresh, "async_send_action", return_value=True) as send:
+            await switch.async_turn_on()
+            send.assert_awaited_once()
+
+    async def test_poll_cancellation_on_connection_changes_and_stop(self):
+        gateway = self.gateway
+        for connected in (True, False):
+            gateway.controller.feed(self.poll)
+            timer, _ = gateway._elevator_call_polls[0]
+            self.connection.connected = connected
+            gateway._sync_connection_availability()
+            self.assertTrue(timer.cancelled())
+            self.assert_call(True, "called")
+        gateway.on_elevator_call_poll(0, self.poll)
+        self.assertFalse(gateway._elevator_call_polls)
+        self.connection.connected = True
+        gateway.controller.feed(self.poll)
+        timer, _ = gateway._elevator_call_polls[0]
+        await gateway.async_stop()
+        self.assertTrue(timer.cancelled())
+        self.assert_call(True, "called")
+
+    async def test_only_exact_polls_arm_expiry(self):
+        for index, value in ((2, 0x31), (3, 0xBB), (3, 0xC0), (4, 1), (5, 0x36),
+                             (7, 2), (8, 1), (9, 0), (10, 2), (17, 1)):
+            raw = bytearray(self.poll)
+            raw[index] = value
+            raw[18] = sum(raw[2:18]) % 256
+            self.gateway.controller._handle_elevator(PacketFrame(bytes(raw)))
+            self.assertFalse(self.gateway._elevator_call_polls, index)
+        with patch.object(self.gateway, "_is_device_selected", return_value=False):
+            self.gateway.controller.feed(self.poll)
+            self.assertFalse(self.gateway._elevator_call_polls)
+
+    async def test_unidentified_peer_warns_once_only_after_validation(self):
+        raw = bytearray(self.poll)
+        raw[5:9] = bytes.fromhex("54003603")
+        raw[18] = sum(raw[2:18]) % 256
+        frame = PacketFrame(bytes(raw))
+        with self.assertNoLogs(gateway_module.LOGGER, "WARNING"):
+            self.assertEqual((0, 0), frame.peer)
+            _ = frame.dev_type, frame.dev_room
+            raw[18] ^= 1
+            self.gateway.controller._dispatch_packet(bytes(raw))
+            raw[5:9] = bytes.fromhex("01000000")
+            raw[18] = sum(raw[2:18]) % 256
+            self.gateway.controller._dispatch_packet(bytes(raw))
+        with self.assertLogs(gateway_module.LOGGER, "WARNING") as logs:
+            self.gateway.controller._dispatch_packet(frame.raw)
+        self.assertEqual(["통신 상대를 식별하지 못했습니다: dest=5400, src=3603"],
+                         [record.getMessage() for record in logs.records])
 
     async def test_elevator_off_and_unsupported_actions_rejected_before_send(self):
         self.gateway.controller.feed(self.arrival)

@@ -16,6 +16,10 @@ from homeassistant.const import Platform
 from homeassistant.core import Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from homeassistant.helpers.translation import async_get_translations
 
 from custom_components.kocom_wallpad import controller as kocom_controller
@@ -45,6 +49,30 @@ QUERY_ACK_03 = bytes.fromhex("aa5530dc00010036033a0000000000000000800d0d")
 WALLPAD_TO_21 = COMMAND_21 + ACK_21 + STATUS_21 + WALLPAD_ACK_21
 WALLPAD_TO_20 = COMMAND_20 + ACK_20 + STATUS_20 + WALLPAD_ACK_20
 ROOM_3 = DeviceKey(DeviceType.THERMOSTAT, 3, 0, SubType.NONE)
+
+
+async def test_gateway_update_signals_are_host_scoped(hass: HomeAssistant) -> None:
+    first = KocomGateway(hass, MockConfigEntry(domain=DOMAIN), "first", 1)
+    second = KocomGateway(hass, MockConfigEntry(domain=DOMAIN), "second", 1)
+    received: list[str] = []
+
+    @callback
+    def record(value: str) -> None:
+        received.append(value)
+
+    for local, remote in (
+        (first.async_signal_device_updated, second.async_signal_device_updated),
+        (first.async_signal_target_updated, second.async_signal_target_updated),
+    ):
+        received.clear()
+        unsubscribe = async_dispatcher_connect(hass, local(ROOM_3.unique_id), record)
+        try:
+            async_dispatcher_send(hass, remote(ROOM_3.unique_id), "remote")
+            async_dispatcher_send(hass, local(ROOM_3.unique_id), "local")
+            await hass.async_block_till_done()
+            assert received == ["local"]
+        finally:
+            unsubscribe()
 
 
 class Wallpad:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
 import time
 from dataclasses import dataclass
 
@@ -46,6 +48,20 @@ class AsyncConnection:
                     asyncio.open_connection(self.host, self.port),
                     timeout=self.connect_timeout,
                 )
+                sock = writer.get_extra_info("socket")
+                setsockopt = getattr(sock, "setsockopt", None)
+                if callable(setsockopt):
+                    with contextlib.suppress(OSError):
+                        setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    for name, value in (
+                        ("TCP_KEEPIDLE", 30),
+                        ("TCP_KEEPINTVL", 10),
+                        ("TCP_KEEPCNT", 3),
+                        ("TCP_USER_TIMEOUT", 60_000),
+                    ):
+                        if hasattr(socket, name):
+                            with contextlib.suppress(OSError):
+                                setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
                 LOGGER.info("소켓 연결을 열었습니다: %s:%s", self.host, self.port)
             self._reader, self._writer = reader, writer
             self._connected = True
@@ -126,7 +142,11 @@ class AsyncConnection:
             raise RuntimeError("연결이 열려 있지 않습니다")
         try:
             chunk = await asyncio.wait_for(self._reader.read(nbytes), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError as e:
+            if e.errno is None:
+                return b""
+            LOGGER.warning("수신에 실패했습니다: %r", e)
+            await self.close()
             return b""
         except (OSError, RuntimeError, serialx.SerialException) as e:
             LOGGER.warning("수신에 실패했습니다: %r", e)

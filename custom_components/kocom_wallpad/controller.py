@@ -88,9 +88,7 @@ class PacketFrame:
             return (self.src[0], self.src[1])
         elif self.src[0] == 0x01:
             return (self.dest[0], self.dest[1])
-        else:
-            LOGGER.warning("통신 상대를 식별하지 못했습니다: dest=%s, src=%s", self.dest.hex(), self.src.hex())
-            return (0, 0)
+        return (0, 0)
 
     @property
     def dev_type(self) -> DeviceType:
@@ -415,6 +413,9 @@ class KocomController:
             if not getattr(self.gateway, "_restore_mode", False):
                 virtual.on_wallpad_request(frame)
             return
+
+        if frame.dest[0] != 0x01 and frame.src[0] != 0x01:
+            LOGGER.warning("통신 상대를 식별하지 못했습니다: dest=%s, src=%s", frame.dest.hex(), frame.src.hex())
 
         device_type = frame.dev_type
         # A wallpad B-family request can be echoed as received data.
@@ -742,6 +743,39 @@ class KocomController:
             and not getattr(self.gateway, "_restore_mode", False)
         ):
             return []
+        restoring = getattr(self.gateway, "_restore_mode", False)
+        room = frame.dev_room
+        if (
+            frame.raw[2] == 0x30
+            and 0xBC <= frame.raw[3] <= 0xBF
+            and frame.raw[4] == 0x00
+            and frame.dest[0] == 0x44
+            and frame.src == b"\x01\x00"
+            and frame.command == 0x01
+            and frame.payload == b"\x03" + bytes(7)
+        ):
+            switch = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.NONE)
+            direction = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.DIRECTION)
+            registry = getattr(self.gateway, "registry", None)
+            confirmed = getattr(self.gateway, "is_device_state_confirmed", None)
+            current = registry.get(direction) if registry is not None else None
+            motion = "called"
+            if current and current.state in ("upward", "downward") and confirmed and confirmed(direction):
+                motion = current.state
+            on_poll = getattr(self.gateway, "on_elevator_call_poll", None)
+            if not restoring and on_poll:
+                on_poll(room, frame.raw)
+            return [
+                DeviceState(switch, Platform.SWITCH, {}, True),
+                DeviceState(direction, Platform.SENSOR, {}, motion),
+            ]
+
+        # Even a moving report supersedes polling. Silence after it cannot end motion.
+        if not restoring and frame.dest == b"\x01\x00" and frame.src[0] == 0x44 and frame.command == 0:
+            cancel = getattr(self.gateway, "cancel_elevator_call_poll", None)
+            if cancel:
+                cancel(room)
+
         states: list[DeviceState] = []
         key = DeviceKey(
             device_type=frame.dev_type,
