@@ -9,7 +9,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import EntityCategory, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -49,6 +49,7 @@ async def async_setup_entry(
         )
     )
     async_add_binary_sensor()
+    async_add_entities([KocomConnectivity(gateway)])
     if gateway.virtual_gasvalve is not None:
         async_add_entities([KocomVirtualGasValve(gateway, gateway.virtual_gasvalve)])
     
@@ -115,3 +116,34 @@ class KocomVirtualGasValve(BinarySensorEntity):
     async def async_added_to_hass(self) -> None:
         self._refresh()
         self.async_on_remove(self._valve.add_listener(self._handle_change))
+
+
+class KocomConnectivity(BinarySensorEntity):
+    """Whether the transport is connected; stays available to show a lost connection."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "connectivity"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, gateway: KocomGateway) -> None:
+        """Attach a host-scoped connectivity sensor to the gateway's parent device."""
+        self._gateway = gateway
+        self._attr_unique_id = f"connectivity:{gateway.host}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, str(gateway.host))})
+
+    @callback
+    def _handle_change(self) -> None:
+        self._attr_is_on = self._gateway.is_transport_available()
+        self.async_write_ha_state()
+
+    async def async_added_to_hass(self) -> None:
+        self._attr_is_on = self._gateway.is_transport_available()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                self._gateway.async_signal_connection_updated(),
+                self._handle_change,
+            )
+        )

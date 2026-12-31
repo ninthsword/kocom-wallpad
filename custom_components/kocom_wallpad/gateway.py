@@ -1273,6 +1273,7 @@ class KocomGateway:
         if connected:
             self._schedule_bootstrap_queries()
             self.queue_virtual_gasvalve_report()
+        async_dispatcher_send(self.hass, self.async_signal_connection_updated())
         for platform_states in self.registry.by_platform.values():
             for dev in platform_states.values():
                 async_dispatcher_send(
@@ -1493,6 +1494,9 @@ class KocomGateway:
 
     def async_signal_target_updated(self, unique_id: str) -> str:
         return f"{DOMAIN}_target_updated_{self.host}_{unique_id}"
+
+    def async_signal_connection_updated(self) -> str:
+        return f"{DOMAIN}_connection_{self.host}"
 
     def get_devices_from_platform(self, platform: Platform) -> list[DeviceState]:
         return self.registry.all_by_platform(platform)

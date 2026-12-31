@@ -223,6 +223,9 @@
             }
         },
         "binary_sensor": {
+            "connectivity": {
+                "name": "Connectivity"
+            },
             "lightcutoff": {
                 "name": "일괄소등 {id}"
             },

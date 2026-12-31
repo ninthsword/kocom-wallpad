@@ -25,7 +25,7 @@ DEVICES = (PARENT, THERMOSTAT, "KOCOM AIRCONDITIONER", "KOCOM", "KOCOM AIRQUALIT
 THERMOSTAT_ENTITIES = ("난방 0-0", "난방 1-0", "보일러 오류코드 0-0", "보일러 오류코드 1-0")
 # The captured thermostat reports carry a current temperature of 20 degrees (wallpad.py).
 CURRENT_TEMPERATURE = re.compile(r"현재 온도:\s*20\s*°C")
-ENTITY_COUNT = 19
+ENTITY_COUNT = 20  # 19 decoded from the synthetic frames and the connectivity sensor
 LISTED_ENTITIES = ("엘리베이터 0-0", "움직임 감지기(현관) 0-0", "환기 0-0", "환기 CO2 0-0", "에어컨 2-0", "일괄소등 255-0")
 CONNECTED_DEVICES = "연결된 장치"
 VIRTUAL_GASVALVE = "가스밸브 가상 단말기"

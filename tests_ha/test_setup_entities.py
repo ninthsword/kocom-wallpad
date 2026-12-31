@@ -11,7 +11,7 @@ from _ha_test_compat import (
 )
 from homeassistant.components.fan import FanEntityFeature
 from homeassistant.config_entries import ConfigEntryState, ConfigFlowContext
-from homeassistant.const import Platform
+from homeassistant.const import EntityCategory, Platform
 from homeassistant.core import HomeAssistant, ServiceCall, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -169,7 +169,9 @@ async def test_entities_from_all_kocom_platforms_are_push_only(hass):
         try:
             await hass.async_block_till_done()
             rows = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-            assert {DeviceType(int(row.unique_id.split("-", 1)[0])) for row in rows} == {
+            connectivity = [row for row in rows if row.unique_id == "connectivity:wallpad.invalid"]
+            assert len(connectivity) == 1
+            assert {DeviceType(int(row.unique_id.split("-", 1)[0])) for row in rows if row not in connectivity} == {
                 DeviceType.LIGHT, DeviceType.LIGHTCUTOFF, DeviceType.OUTLET, DeviceType.THERMOSTAT,
                 DeviceType.AIRCONDITIONER, DeviceType.VENTILATION, DeviceType.GASVALVE,
                 DeviceType.ELEVATOR, DeviceType.MOTION, DeviceType.AIRQUALITY,
@@ -718,3 +720,37 @@ async def test_elevator_disconnect_rejects_service_and_reconnect_is_unknown(hass
         await elevator_service(hass, ids, "turn_on")
         assert sent == [ELEVATOR_REQUEST]
         assert elevator_states(hass, ids) == ["off", "arrival", "12"]
+
+
+@pytest.mark.asyncio
+async def test_connectivity_sensor_follows_transport_on_the_parent_device(hass: HomeAssistant) -> None:
+    host = "wallpad.invalid"
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": host, "port": 8899})
+    entry.add_to_hass(hass)
+    opened, closed, connected, idle, recv, send = _virtual_connection_patches([])
+    with opened, closed, connected as connected, idle, recv, send:
+        connected.return_value = False
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+        registry = er.async_get(hass)
+        entity_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"connectivity:{host}")
+        assert entity_id is not None
+        row = registry.async_get(entity_id)
+        assert row is not None and row.device_id is not None
+        assert row.device_id == gateway.device_registry_id and row.entity_category == EntityCategory.DIAGNOSTIC
+        parent = dr.async_get(hass).async_get(row.device_id)
+        assert parent is not None and parent.identifiers == {(DOMAIN, host)}
+        assert parent.name == "Kocom Wallpad"
+
+        # A converter that is unreachable from the start already shows as disconnected.
+        for value, expected in ((False, "off"), (True, "on"), (False, "off"), (True, "on")):
+            connected.return_value = value
+            gateway._sync_connection_availability()
+            await _settle(hass)
+            state = hass.states.get(entity_id)
+            assert state is not None and state.state == expected
+            assert state.attributes["device_class"] == "connectivity"
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
