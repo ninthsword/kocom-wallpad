@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from homeassistant.components.climate import ClimateEntity
@@ -19,7 +20,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoredExtraData
 
-from . import gateways
+from . import running_converters
 from .const import EVENT_THERMOSTAT_CHANGED, DeviceType, SubType
 from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
@@ -37,8 +38,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Kocom climate platform."""
-    for gateway in gateways(hass, entry):
-        setup_entities(gateway, Platform.CLIMATE, KocomClimate, async_add_entities)
+    setup_entities(running_converters(hass, entry), Platform.CLIMATE, KocomClimate, async_add_entities)
 
 
 class KocomClimate(KocomBaseEntity, ClimateEntity):
@@ -70,6 +70,7 @@ class KocomClimate(KocomBaseEntity, ClimateEntity):
             and 0x00 <= key.room_index <= 0xFE
         )
         self._change_sequence = 0
+        self._change_gateway = gateway
         self._change_source: str | None = None
         self._change_time: datetime | None = None
 
@@ -78,15 +79,21 @@ class KocomClimate(KocomBaseEntity, ClimateEntity):
         await super().async_added_to_hass()
         if not self._is_primary_thermostat:
             return
-        self._unsubs.append(async_dispatcher_connect(
-            self.hass, self.gateway.async_signal_target_updated(self._device.key.unique_id),
-            self.async_write_ha_state,
-        ))
+        for gateway in self.gateway.peers:
+            self._unsubs.append(async_dispatcher_connect(
+                self.hass, gateway.async_signal_target_updated(self._device.key.unique_id),
+                partial(self._async_target_updated, gateway),
+            ))
         last = await self.async_get_last_extra_data()
         if last is not None:
             self.gateway.controller.restore_home_target(
                 self._device.key.room_index, last.as_dict().get("home_target")
             )
+
+    @callback
+    def _async_target_updated(self, gateway: KocomGateway) -> None:
+        if gateway is self.gateway:
+            self.async_write_ha_state()
 
     @property
     def extra_restore_state_data(self) -> RestoredExtraData:
@@ -103,6 +110,12 @@ class KocomClimate(KocomBaseEntity, ClimateEntity):
     def update_from_state(self) -> None:
         """Write state; record a newly labelled thermostat change once."""
         label = getattr(self._device, "_change_label", None)
+        if self.gateway is not self._change_gateway:
+            # Go on with the new carrier's numbering; only a change in this very report is new.
+            self._change_gateway = self.gateway
+            self._change_sequence = (
+                self.gateway.controller._change_sequence if label is None else label["sequence"] - 1
+            )
         if (
             not self._is_primary_thermostat
             or label is None

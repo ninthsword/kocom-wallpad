@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorEntityDescription
@@ -18,7 +19,13 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 
-from .const import DOMAIN, LOGGER, DeviceType, SubType
+from .const import DOMAIN, LOGGER, SubType
+from .functions import (
+    FUNCTIONS,
+    async_store_converter,
+    device_row,
+    wallpad_id,
+)
 from .gateway import KocomGateway
 
 ENTITY_DESCRIPTION_MAP = {
@@ -31,20 +38,27 @@ ENTITY_DESCRIPTION_MAP = {
 }
 
 
-def setup_entities(gateway: KocomGateway, platform: Platform, entity_type, async_add_entities) -> None:
-    """Publish restored and newly discovered devices under the same converter."""
+def setup_entities(state, platform: Platform, entity_type, async_add_entities) -> None:
+    """Publish each restored or newly discovered device once, through the converter that carries it."""
     @callback
-    def add_devices(devices):
-        if devices:
-            async_add_entities(
-                [entity_type(gateway, dev) for dev in devices],
-                config_subentry_id=gateway.subentry_id,
-            )
+    def add_devices(gateway, devices):
+        new = []
+        for dev in devices:
+            if not gateway.carries(dev.key):
+                continue
+            if (entity := state.entities.get(dev.key.key)) is None:
+                state.entities[dev.key.key] = entity = entity_type(gateway, dev)
+                new.append(entity)
+            else:
+                entity.async_reported(gateway, dev)
+        if new:
+            async_add_entities(new)
 
-    gateway.platform_unsubs.append(async_dispatcher_connect(
-        gateway.hass, gateway.async_signal_new_device(platform), add_devices
-    ))
-    add_devices(gateway.get_devices_from_platform(platform))
+    for gateway in tuple(state.running.values()):
+        gateway.platform_unsubs.append(async_dispatcher_connect(
+            gateway.hass, gateway.async_signal_new_device(platform), partial(add_devices, gateway)
+        ))
+        add_devices(gateway, gateway.get_devices_from_platform(platform))
 
 
 class KocomBaseEntity(RestoreEntity):
@@ -56,24 +70,22 @@ class KocomBaseEntity(RestoreEntity):
         """Initialize the base entity."""
         super().__init__()
         self.gateway = gateway
-        self._device = device
+        self._device: Any = device
         self._unsubs: list[Callable[[], None]] = []
 
-        self._attr_unique_id = f"{device.key.unique_id}:{self.gateway.host}"
+        self._attr_unique_id = f"{device.key.unique_id}:{wallpad_id(gateway.entry)}"
         self.entity_description = ENTITY_DESCRIPTION_MAP[self._device.platform](
             key=self.format_key,
             has_entity_name=True,
             translation_key=self.format_key,
             translation_placeholders={"id": self.format_translation_placeholders}
         )
-        group = self.format_identifiers
-        is_line = getattr(gateway, "subentry_id", None) is not None
+        identifier, name = FUNCTIONS[device.key.device_type]
         self._attr_device_info = DeviceInfo(
-            connections={(self.gateway.host, self._attr_unique_id)},
-            identifiers={(DOMAIN, f"{group}:{gateway.host}" if is_line else group)},
+            identifiers={(DOMAIN, identifier)},
             manufacturer="KOCOM Co., Ltd",
             model="Smart Wallpad",
-            name=f"{gateway.line_name} {group}" if is_line else group,
+            name=name,
             via_device_id=self.gateway.device_registry_id,
         )
         
@@ -91,29 +103,35 @@ class KocomBaseEntity(RestoreEntity):
         else:
             return f"{self._device.key.room_index!s}-{self._device.key.device_index!s}"
 
-    @property
-    def format_identifiers(self) -> str:
-        if self._device.key.device_type in {
-            DeviceType.VENTILATION, DeviceType.GASVALVE, DeviceType.ELEVATOR, DeviceType.MOTION
-        }:
-            return "KOCOM"
-        elif self._device.key.device_type in {
-            DeviceType.LIGHT, DeviceType.LIGHTCUTOFF, DeviceType.DIMMINGLIGHT
-        }:
-            return "KOCOM LIGHT"
-        else:
-            return f"KOCOM {self._device.key.device_type.name}"
-
     async def async_added_to_hass(self):
-        sig = self.gateway.async_signal_device_updated(self._device.key.unique_id)
-
-        @callback
-        def _handle_update(dev):
-            self._device = dev
-            self.update_from_state()
-        self._unsubs.append(async_dispatcher_connect(self.hass, sig, _handle_update))
+        for gateway in self.gateway.peers:
+            self._unsubs.append(async_dispatcher_connect(
+                self.hass,
+                gateway.async_signal_device_updated(self._device.key.unique_id),
+                partial(self.async_reported, gateway),
+            ))
+        # Home Assistant gives a row it deleted earlier its former options back.
+        row = device_row(self.hass, self.gateway.entry, self._device.platform, self._device.key.unique_id)
+        if row is not None and self.gateway.converter_id is not None:
+            async_store_converter(self.hass, row, self.gateway.converter_id)
         # A report can arrive after platform construction but before subscription.
         self._device = self.gateway.registry.get(self._device.key) or self._device
+
+    def get_initial_entity_options(self) -> Mapping[str, Mapping[str, Any]]:
+        """Remember the carrier in a new row, also in one that is created disabled."""
+        return {
+            **(super().get_initial_entity_options() or {}), DOMAIN: {"converter": self.gateway.converter_id},
+        }
+
+    @callback
+    def async_reported(self, gateway: KocomGateway, dev: Any) -> None:
+        """Follow the converter that carries the device; what another one reports changes nothing."""
+        if not gateway.carries(dev.key):
+            return
+        self.gateway = gateway
+        self._device = dev
+        if self._unsubs:
+            self.update_from_state()
 
     async def async_will_remove_from_hass(self) -> None:
         for unsub in self._unsubs:

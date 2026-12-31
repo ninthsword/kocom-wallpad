@@ -29,6 +29,18 @@ from custom_components.kocom_wallpad.sensor import KocomSensor
 from custom_components.kocom_wallpad.switch import KocomSwitch
 from custom_components.kocom_wallpad.transport import AsyncConnection
 
+# What an entry holds once its migration step has run.
+CONVERTED = {"host": "wallpad.invalid", "port": 8899, "wallpad_id": "wallpad.invalid", "id": "wallpad.invalid"}
+
+
+async def _open_converter(hass, entry):
+    """Open the form of the entry's only converter."""
+    flows = hass.config_entries.flow
+    listed = await flows.async_init(
+        DOMAIN, context=ConfigFlowContext(source="reconfigure", entry_id=entry.entry_id),
+    )
+    return await flows.async_configure(listed["flow_id"], {"converter": f"converter:{entry.data['id']}"})
+
 
 @pytest.mark.asyncio
 async def test_gateway_registry_identity_and_reload(hass):
@@ -49,7 +61,7 @@ async def test_gateway_registry_identity_and_reload(hass):
 
     async def start(gateway):
         assert gateway.device_registry_id == parent.id
-        gateway.registry.upsert(device)
+        gateway.on_device_state(device)
 
     with (
         patch.object(KocomGateway, "async_start", start),
@@ -65,7 +77,7 @@ async def test_gateway_registry_identity_and_reload(hass):
             info = info.as_dict()
         assert info is not None and info.get("via_device_id") == parent.id
         assert "via_device" not in info
-        assert info.get("connections") == {("wallpad.invalid", unique_id)}
+        assert "connections" not in info
         entity_id = er.async_get(hass).async_get_entity_id("light", DOMAIN, unique_id)
         assert entity_id is not None
         entity = er.async_get(hass).async_get(entity_id)
@@ -78,6 +90,7 @@ async def test_gateway_registry_identity_and_reload(hass):
         registered = registry.async_get(child.id)
         assert isinstance(registered, dr.DeviceEntry)
         assert registered.via_device_id == parent.id
+        assert (registered.name, registered.connections) == ("조명", set())
         assert hass.data[DOMAIN][entry.entry_id].device_registry_id == parent.id
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -88,7 +101,7 @@ async def test_gateway_registry_identity_and_reload(hass):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_forward", [False, True], ids=["exception", "cancellation"])
 async def test_platform_forward_failure_stops_gateway_before_retry(hass, cancel_forward):
-    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899})
+    entry = MockConfigEntry(domain=DOMAIN, data=CONVERTED)
     entry.add_to_hass(hass)
     writers = [create_autospec(asyncio.StreamWriter, instance=True) for _ in range(2)]
     open_tcp = AsyncMock(side_effect=[(asyncio.StreamReader(), writer) for writer in writers])
@@ -228,9 +241,7 @@ async def test_reconfigure_keeps_deselected_lighting_rows_without_restoring_or_r
                 cache.append((state, {"packet": packet}))
             mock_restore_cache_with_extra_data(hass, cache)
 
-            flow = await hass.config_entries.flow.async_init(
-                DOMAIN, context=ConfigFlowContext(source="reconfigure", entry_id=entry.entry_id),
-            )
+            flow = await _open_converter(hass, entry)
             result = await hass.config_entries.flow.async_configure(flow["flow_id"], {
                 "connected_devices": ["thermostat"],
             })
@@ -346,7 +357,7 @@ async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselectio
             }
             parent = by_identifier[(DOMAIN, host)]
             virtual = by_identifier[(DOMAIN, f"virtual_gasvalve:{host}")]
-            assert virtual.name == "가스밸브 가상 단말기" and virtual.via_device_id == parent.id
+            assert virtual.name == "가스밸브" and virtual.via_device_id == parent.id
             assert "deprecated as device infos" not in caplog.text
             registry = er.async_get(hass)
             entity_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"virtual_gasvalve:{host}")
@@ -396,9 +407,7 @@ async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselectio
             hass.states.async_set(relay, "off")
             await settle()
             assert sensor().state == "on"
-            flow = await hass.config_entries.flow.async_init(
-                DOMAIN, context=ConfigFlowContext(source="reconfigure", entry_id=entry.entry_id),
-            )
+            flow = await _open_converter(hass, entry)
             result = await hass.config_entries.flow.async_configure(flow["flow_id"], {
                 "connected_devices": ["light"],
             })
@@ -549,7 +558,7 @@ PANEL_ELEVATOR_ARRIVAL = bytes.fromhex("aa5530bc005400440001030c000000000000940d
 async def restored_elevator(hass, packet=ELEVATOR_ARRIVAL):
     """Persist real entity extra data and restore it into a fresh loaded gateway."""
     host = "wallpad.invalid"
-    entry = MockConfigEntry(domain=DOMAIN, data={"host": host, "port": 8899})
+    entry = MockConfigEntry(domain=DOMAIN, data=CONVERTED)
     entry.add_to_hass(hass)
     registry = er.async_get(hass)
     source = KocomGateway(hass, entry, host, 8899)
@@ -898,7 +907,7 @@ async def test_connectivity_sensor_follows_transport_on_the_parent_device(hass: 
         assert row.device_id == gateway.device_registry_id and row.entity_category == EntityCategory.DIAGNOSTIC
         parent = dr.async_get(hass).async_get(row.device_id)
         assert parent is not None and parent.identifiers == {(DOMAIN, host)}
-        assert parent.name == "Kocom Wallpad"
+        assert parent.name == "코콤 월패드"
 
         # A converter that is unreachable from the start already shows as disconnected.
         for value, expected in ((False, "off"), (True, "on"), (False, "off"), (True, "on")):

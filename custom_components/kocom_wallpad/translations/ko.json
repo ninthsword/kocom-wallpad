@@ -34,8 +34,18 @@
                 }
             },
             "reconfigure": {
-                "description": "연결된 장치, 통신 및 난방 표시 설정을 변경하세요.",
+                "title": "코콤 월패드 재구성",
+                "description": "설정할 변환기를 고르거나 변환기를 추가하세요.",
                 "data": {
+                    "converter": "변환기"
+                }
+            },
+            "converter": {
+                "description": "변환기의 이름과 주소, 연결된 장치, 통신 및 난방 표시 설정을 변경하세요.",
+                "data": {
+                    "name": "변환기 이름",
+                    "host": "호스트",
+                    "port": "포트",
                     "connected_devices": "연결된 장치",
                     "elevator_line": "엘리베이터 통신 방식",
                     "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
@@ -48,9 +58,11 @@
                     "boiler_dhw": "보일러 온수 사용 상태",
                     "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
                     "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
-                    "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단"
+                    "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단",
+                    "remove_converter": "이 변환기 삭제"
                 },
                 "data_description": {
+                    "host": "새 변환기로 바꿨다면 주소와 포트만 고치세요. 엔티티와 이력은 유지됩니다. 시리얼 통신이면 장치 경로를 입력하고 포트는 무시하세요.",
                     "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
                     "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
                     "ack_wait": "난방 요청을 보낸 뒤 단말기의 확인 응답을 기다리는 시간입니다. 0.5초부터 3초까지 설정할 수 있으며 기본값은 1초입니다.",
@@ -62,14 +74,67 @@
                     "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다.",
                     "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
                     "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
+                    "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다.",
+                    "remove_converter": "켜고 저장하면 이 변환기와 이 변환기가 담당하던 엔티티를 삭제합니다."
+                },
+                "title": "변환기 설정"
+            },
+            "add": {
+                "description": "변환기 이름과 주소, 포트를 입력하세요. 이름은 연결 상태 센서와 재구성 화면에만 표시됩니다.",
+                "data": {
+                    "name": "변환기 이름",
+                    "host": "호스트",
+                    "port": "포트",
+                    "connected_devices": "연결된 장치",
+                    "elevator_line": "엘리베이터 통신 방식",
+                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
+                    "boiler_target_hold": "난방 희망온도 표시 유지",
+                    "boiler_power": "보일러 순간 소비 전력",
+                    "boiler_heating": "보일러 난방 상태",
+                    "boiler_heating_state": "난방 중 상태값",
+                    "boiler_dhw": "보일러 온수 사용 상태",
+                    "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
+                    "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
+                    "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단"
+                },
+                "data_description": {
+                    "host": "시리얼 통신인 경우 호스트에 입력하고 포트는 무시하세요.",
+                    "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
+                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
+                    "boiler_target_hold": "보일러 센서로 난방 시작을 확인하는 동안 Home Assistant의 희망온도 표시를 최대 60초 유지합니다. 기본값은 꺼짐입니다.",
+                    "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
+                    "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
+                    "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
+                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다.",
+                    "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
+                    "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
                     "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다."
+                },
+                "title": "변환기 추가"
+            },
+            "merge": {
+                "title": "다른 설정 항목의 변환기 합치기",
+                "description": "같은 월패드에 연결했지만 따로 등록한 변환기를 이 항목으로 옮깁니다. 저장된 설정과 엔티티, 이력은 유지되고 기존 항목은 사라집니다. 되돌릴 수 없으므로 먼저 백업하세요.",
+                "data": {
+                    "name": "변환기 이름",
+                    "entry": "합칠 설정 항목"
+                },
+                "data_description": {
+                    "name": "옮겨 올 항목의 첫 번째 변환기에 붙일 이름입니다."
                 }
             }
         },
         "abort": {
             "already_configured": "이미 등록된 변환기입니다.",
             "single_instance_allowed": "단일 구성만 허용됩니다.",
-            "reconfigure_successful": "설정을 저장했습니다."
+            "reconfigure_successful": "설정을 저장했습니다.",
+            "entry_gone": "재구성하던 항목이 없습니다. 삭제했거나 다른 항목에 합쳤는지 통합구성요소 화면에서 확인하세요.",
+            "converter_gone": "선택한 변환기가 없습니다. 재구성을 다시 여세요.",
+            "merged": "변환기를 합쳤습니다.",
+            "merge_failed": "변환기를 합치지 못했습니다. 두 항목이 모두 정상으로 실행 중인지, 그사이 설정이 바뀌지 않았는지 확인한 뒤 다시 시도하세요.",
+            "merge_conflict": "두 항목에 같은 장치의 엔티티가 있어 합칠 수 없습니다. 두 항목의 엔티티 목록에서 겹치는 장치를 확인하세요. 같은 월패드라면 한쪽 항목을 삭제한 뒤 변환기를 추가하세요.",
+            "not_converted": "이 항목은 아직 새 구조로 바뀌지 않았습니다. 항목을 켜거나 Home Assistant를 재시작한 뒤 다시 여세요.",
+            "last_converter": "마지막 변환기는 삭제할 수 없습니다. 더 쓰지 않는다면 코콤 월패드 항목을 삭제하세요."
         },
         "error": {
             "invalid_host": "호스트 또는 시리얼 장치 경로를 입력하세요.",
@@ -89,131 +154,18 @@
             "virtual_gasvalve_with_gasvalve": "가스밸브 가상 단말기는 가스밸브와 함께 선택할 수 없습니다.",
             "virtual_gasvalve_switch_required": "가스밸브 가상 단말기에 사용할 스위치 엔티티를 선택하세요.",
             "virtual_gasvalve_same_switch": "차단기 릴레이와 인덕션 차단 릴레이는 서로 다른 엔티티로 선택하세요.",
-            "invalid_virtual_gasvalve_cut_on": "차단 릴레이의 차단 방향을 켜짐 또는 꺼짐으로 선택하세요."
-        }
-    },
-    "config_subentries": {
-        "line": {
-            "entry_type": "회선",
-            "initiate_flow": {
-                "user": "회선 추가",
-                "reconfigure": "회선 재구성"
-            },
-            "step": {
-                "source": {
-                    "title": "회선 추가",
-                    "menu_options": {
-                        "user": "새 변환기 추가",
-                        "move": "이미 등록한 변환기 옮기기"
-                    }
-                },
-                "move": {
-                    "title": "등록한 변환기 옮기기",
-                    "description": "별도 항목으로 등록한 변환기를 이 항목의 회선으로 옮깁니다. 저장된 설정과 엔티티, 이력은 유지되고 기존 항목은 사라집니다.",
-                    "data": {
-                        "name": "회선 이름",
-                        "entry": "옮길 변환기"
-                    }
-                },
-                "user": {
-                    "description": "회선 이름과 변환기의 주소, 포트를 입력하세요.",
-                    "data": {
-                        "name": "회선 이름",
-                        "host": "호스트",
-                        "port": "포트",
-                        "connected_devices": "연결된 장치",
-                        "elevator_line": "엘리베이터 통신 방식",
-                        "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
-                        "boiler_target_hold": "난방 희망온도 표시 유지",
-                        "boiler_power": "보일러 순간 소비 전력",
-                        "boiler_heating": "보일러 난방 상태",
-                        "boiler_heating_state": "난방 중 상태값",
-                        "boiler_dhw": "보일러 온수 사용 상태",
-                        "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
-                        "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
-                        "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단"
-                    },
-                    "data_description": {
-                        "host": "시리얼 통신인 경우 호스트에 입력하고 포트는 무시하세요.",
-                        "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
-                        "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
-                        "boiler_target_hold": "보일러 센서로 난방 시작을 확인하는 동안 Home Assistant의 희망온도 표시를 최대 60초 유지합니다. 기본값은 꺼짐입니다.",
-                        "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
-                        "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
-                        "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
-                        "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다.",
-                        "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
-                        "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
-                        "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다."
-                    },
-                    "title": "회선 추가"
-                },
-                "reconfigure": {
-                    "description": "연결된 장치, 통신 및 난방 표시 설정을 변경하세요.",
-                    "data": {
-                        "name": "회선 이름",
-                        "connected_devices": "연결된 장치",
-                        "elevator_line": "엘리베이터 통신 방식",
-                        "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
-                        "ack_wait": "단말기 확인 응답 대기",
-                        "report_wait": "단말기 상태 보고 대기",
-                        "boiler_target_hold": "난방 희망온도 표시 유지",
-                        "boiler_power": "보일러 순간 소비 전력",
-                        "boiler_heating": "보일러 난방 상태",
-                        "boiler_heating_state": "난방 중 상태값",
-                        "boiler_dhw": "보일러 온수 사용 상태",
-                        "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
-                        "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
-                        "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단"
-                    },
-                    "data_description": {
-                        "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
-                        "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
-                        "ack_wait": "난방 요청을 보낸 뒤 단말기의 확인 응답을 기다리는 시간입니다. 0.5초부터 3초까지 설정할 수 있으며 기본값은 1초입니다.",
-                        "report_wait": "확인 응답을 받은 난방 명령이나 조회의 상태 보고를 송신 시점부터 기다리는 시간입니다. 2초부터 10초까지 설정할 수 있으며 기본값은 5초입니다.",
-                        "boiler_target_hold": "보일러 센서로 난방 시작을 확인하는 동안 Home Assistant의 희망온도 표시를 최대 60초 유지합니다. 기본값은 꺼짐입니다.",
-                        "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
-                        "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
-                        "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
-                        "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다.",
-                        "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
-                        "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
-                        "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다."
-                    },
-                    "title": "회선 재구성"
-                }
-            },
-            "abort": {
-                "already_configured": "이미 등록된 변환기입니다.",
-                "reconfigure_successful": "설정을 저장했습니다.",
-                "moved": "변환기를 회선으로 옮겼습니다.",
-                "move_failed": "변환기를 옮기지 않았습니다. 이 항목이 실행 중인지, 옮길 항목이 사용 중지되거나 삭제되지 않았는지, 옮길 항목에 회선이 추가되지 않았는지, 옮길 항목을 시작하거나 중지하거나 다시 불러오거나 다른 곳으로 옮기는 중이 아닌지 확인한 뒤 다시 시도하세요. 옮길 항목을 멈출 수 없는 상태라면 Home Assistant를 다시 시작하세요.",
-                "move_collision": "변환기를 옮기지 않았습니다. 옮길 변환기의 호스트가 이 항목의 기기가 이미 쓰는 이름(예: KOCOM)과 겹칩니다. 호스트를 확인하세요. 이 변환기는 이 항목의 회선으로 옮길 수 없으며, 다시 시도해도 결과는 같습니다."
-            },
-            "error": {
-                "invalid_name": "회선 이름을 입력하세요.",
-                "invalid_host": "호스트 또는 시리얼 장치 경로를 입력하세요.",
-                "invalid_port": "TCP 포트는 1부터 65535 사이의 값으로 입력하세요.",
-                "cannot_connect": "연결할 수 없습니다.",
-                "invalid_elevator_line": "엘리베이터 통신 방식을 자동, 월패드, 현관 패널 중에서 선택하세요.",
-                "no_connected_devices": "연결된 장치를 하나 이상 선택하세요.",
-                "invalid_cutoff_release": "추가 송신 여부를 켜짐 또는 꺼짐으로 선택하세요.",
-                "invalid_ack_wait": "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요.",
-                "invalid_report_wait": "상태 보고 대기 시간은 2초부터 10초 사이로 입력하세요.",
-                "report_wait_shorter_than_ack_wait": "상태 보고 대기 시간은 확인 응답 대기 시간과 같거나 길어야 합니다.",
-                "invalid_boiler_target_hold": "희망온도 표시 유지 여부를 켜짐 또는 꺼짐으로 선택하세요.",
-                "invalid_boiler_source": "이 항목에 맞는 센서 엔티티를 선택하세요.",
-                "duplicate_boiler_source": "각 항목에서 서로 다른 엔티티를 선택하세요.",
-                "invalid_boiler_heating_state": "센서가 난방 중에 보고하는 유효한 상태값을 입력하세요.",
-                "boiler_dhw_required": "상태 센서를 사용하려면 온수 사용을 감지하는 이진 센서가 필요합니다.",
-                "virtual_gasvalve_with_gasvalve": "가스밸브 가상 단말기는 가스밸브와 함께 선택할 수 없습니다.",
-                "virtual_gasvalve_switch_required": "가스밸브 가상 단말기에 사용할 스위치 엔티티를 선택하세요.",
-                "virtual_gasvalve_same_switch": "차단기 릴레이와 인덕션 차단 릴레이는 서로 다른 엔티티로 선택하세요.",
-                "invalid_virtual_gasvalve_cut_on": "차단 릴레이의 차단 방향을 켜짐 또는 꺼짐으로 선택하세요."
-            }
+            "invalid_virtual_gasvalve_cut_on": "차단 릴레이의 차단 방향을 켜짐 또는 꺼짐으로 선택하세요.",
+            "invalid_name": "변환기 이름을 입력하세요.",
+            "already_configured": "이미 등록된 변환기입니다."
         }
     },
     "selector": {
+        "converter": {
+            "options": {
+                "add": "변환기 추가",
+                "merge": "다른 설정 항목의 변환기 합치기"
+            }
+        },
         "elevator_line": {
             "options": {
                 "auto": "자동",
@@ -239,29 +191,29 @@
     "entity": {
         "light": {
             "light": {
-                "name": "조명 {id}"
+                "name": "{id}"
             },
             "dimminglight": {
-                "name": "디밍 조명 {id}"
+                "name": "디밍 {id}"
             },
             "lightcutoff": {
-                "name": "일괄소등 {id}"
+                "name": "{id}"
             }
         },
         "switch": {
             "outlet": {
-                "name": "콘센트 {id}"
+                "name": "{id}"
             },
             "gasvalve": {
-                "name": "가스밸브 {id}"
+                "name": "{id}"
             },
             "elevator": {
-                "name": "엘리베이터 {id}"
+                "name": "호출 {id}"
             }
         },
         "climate": {
             "thermostat": {
-                "name": "난방 {id}",
+                "name": "{id}",
                 "state_attributes": {
                     "change_source": {
                         "name": "변경 주체",
@@ -299,12 +251,12 @@
                 }
             },
             "airconditioner": {
-                "name": "에어컨 {id}"
+                "name": "{id}"
             }
         },
         "fan": {
             "ventilation": {
-                "name": "환기 {id}",
+                "name": "{id}",
                 "state_attributes": {
                     "preset_mode": {
                         "name": "모드",
@@ -321,28 +273,28 @@
         },
         "sensor": {
             "elevator-direction": {
-                "name": "엘리베이터 방향 {id}"
+                "name": "방향 {id}"
             },
             "elevator-floor": {
-                "name":"엘리베이터 층수 {id}"
+                "name": "층수 {id}"
             },
             "airquality-co2": {
-                "name": "공기질 CO2 {id}"
+                "name": "CO2 {id}"
             },
             "airquality-voc": {
-                "name": "공기질 VOC {id}"
+                "name": "VOC {id}"
             },
             "airquality-pm25": {
-                "name": "공기질 PM2.5 {id}"
+                "name": "PM2.5 {id}"
             },
             "airquality-pm10": {
-                "name": "공기질 PM10 {id}"
+                "name": "PM10 {id}"
             },
             "airquality-humidity": {
-                "name": "공기질 습도 {id}"
+                "name": "습도 {id}"
             },
             "airquality-temp": {
-                "name": "공기질 온도 {id}"
+                "name": "온도 {id}"
             },
             "thermostat-heattemp": {
                 "name": "보일러 난방수 온도 {id}"
@@ -351,7 +303,7 @@
                 "name": "보일러 온수 온도 {id}"
             },
             "ventilation-co2": {
-                "name": "환기 CO2 {id}"
+                "name": "CO2 {id}"
             }
         },
         "binary_sensor": {
@@ -359,16 +311,22 @@
                 "name": "연결 상태"
             },
             "lightcutoff": {
-                "name": "일괄소등 {id}"
+                "name": "{id}"
             },
             "motion": {
-                "name": "움직임 감지기(현관) {id}"
+                "name": "현관 {id}"
             },
             "thermostat-errcode": {
                 "name": "보일러 오류코드 {id}"
             },
             "ventilation-errcode": {
-                "name": "환기 오류코드 {id}"
+                "name": "오류코드 {id}"
+            },
+            "converter_connectivity": {
+                "name": "{converter} 연결 상태"
+            },
+            "virtual_gasvalve": {
+                "name": "가상 단말기"
             }
         }
     }

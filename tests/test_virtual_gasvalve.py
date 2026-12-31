@@ -328,6 +328,7 @@ class VirtualGasValveTests(unittest.IsolatedAsyncioTestCase):
     async def test_answer_passes_an_integration_query_hold_that_blocks_an_ordinary_command(self) -> None:
         self.gw = self._start({**SETTINGS, "connected_devices": ["light", "thermostat", "virtual_gasvalve"]},
                               host="query-hold")
+        offline.carry_rooms(self.gw)
         await self._settle_initial_report()
         query_packet = _frame(1, command=QUERY, from_wallpad=True)
 

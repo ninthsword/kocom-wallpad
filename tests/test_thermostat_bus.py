@@ -116,9 +116,10 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
     def _start_gateway(self, data: dict[str, object]) -> None:
         self.gateway = gateway.KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True, data=data, entry_id="entry"),
+            create_autospec(ConfigEntry, instance=True, data={**offline._CONVERTED, **data}, entry_id="entry"),
             "test", 1,
         )
+        offline.carry_rooms(self.gateway)
         connection = self.gateway.conn
         assert isinstance(connection, offline._FakeConnection)
         self.connection = connection

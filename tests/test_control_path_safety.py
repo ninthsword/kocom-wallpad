@@ -53,7 +53,7 @@ def _install_homeassistant_shims() -> None:
     _set_attributes(const, UnitOfTemperature=types.SimpleNamespace(CELSIUS="°C"))
     _set_attributes(const, ATTR_TEMPERATURE="temperature")
     _set_attributes(const, ATTR_RESTORED="restored", ATTR_UNIT_OF_MEASUREMENT="unit_of_measurement")
-    _set_attributes(const, CONF_HOST="host")
+    _set_attributes(const, CONF_HOST="host", CONF_NAME="name")
     _set_attributes(const, CONF_PORT="port")
     _set_attributes(const, EVENT_HOMEASSISTANT_STOP="stop")
     _set_attributes(homeassistant, const=const)
@@ -72,8 +72,7 @@ def _install_homeassistant_shims() -> None:
 
     _set_attributes(core, Context=_Context)
     config_entries = _module("homeassistant.config_entries")
-    _set_attributes(config_entries, ConfigEntry=object, ConfigEntryState=object,
-                    SIGNAL_CONFIG_ENTRY_CHANGED="config_entry_changed")
+    _set_attributes(config_entries, ConfigEntry=object)
 
     components = _module("homeassistant.components")
     climate = _module("homeassistant.components.climate")
@@ -160,15 +159,20 @@ def _install_homeassistant_shims() -> None:
 
     _set_attributes(entity, DeviceInfo=_DeviceInfo)
     entity_registry = _module("homeassistant.helpers.entity_registry")
-    _set_attributes(entity_registry, async_get=lambda hass: None)
+    # No entity has a registry row; the tests with rows patch the lookups they need.
+    _set_attributes(entity_registry, async_get=lambda hass: types.SimpleNamespace(
+        async_get_entity_id=lambda domain, platform, unique_id: None
+    ))
     _set_attributes(entity_registry, async_entries_for_config_entry=lambda registry, entry_id: [])
     device_registry = _module("homeassistant.helpers.device_registry")
     _set_attributes(device_registry, DeviceInfo=_DeviceInfo)
     _set_attributes(device_registry, async_get=lambda hass: None)
+    _set_attributes(device_registry, async_entries_for_config_entry=lambda registry, entry_id: [])
     restore_state = _module("homeassistant.helpers.restore_state")
     _set_attributes(restore_state, async_get=lambda hass: types.SimpleNamespace(last_states={}))
     _set_attributes(restore_state, RestoreEntity=_RestoreEntity)
     _set_attributes(restore_state, RestoredExtraData=lambda value: value)
+    _set_attributes(_module("homeassistant.helpers.translation"), async_get_translations=AsyncMock(return_value={}))
     dispatcher = _module("homeassistant.helpers.dispatcher")
     _set_attributes(dispatcher, async_dispatcher_send=lambda *args, **kwargs: None)
     _set_attributes(dispatcher, async_dispatcher_connect=lambda *_args, **_kwargs: lambda: None)
@@ -207,6 +211,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 import custom_components.kocom_wallpad as integration_module
 from custom_components.kocom_wallpad import async_setup_entry
+from custom_components.kocom_wallpad import functions as functions_module
 from custom_components.kocom_wallpad import gateway as gateway_module
 from custom_components.kocom_wallpad import transport as transport_module
 from custom_components.kocom_wallpad.climate import KocomClimate
@@ -220,6 +225,14 @@ from custom_components.kocom_wallpad.models import DeviceKey, DeviceState
 from custom_components.kocom_wallpad.sensor import KocomSensor
 from custom_components.kocom_wallpad.switch import KocomSwitch
 from custom_components.kocom_wallpad.transport import AsyncConnection
+
+_CONVERTED = {"wallpad_id": "test", "id": "test"}
+
+
+def carry_rooms(gateway: KocomGateway) -> None:
+    """Make the gateway carry every heating room, as setup does from the rows."""
+    if gateway._is_device_selected(DeviceType.THERMOSTAT):
+        gateway.carriers.update({f"5-{room}_0-0": gateway for room in range(0xFF)})
 
 
 class _Registry:
@@ -863,7 +876,9 @@ class ProtocolFixtureTests(unittest.TestCase):
                          [(state.key.sub_type, state.state) for state in second])
 
     def test_airquality_sensors_report_measurement_state_class(self):
-        gateway = create_autospec(KocomGateway, instance=True, host="test", device_registry_id=None)
+        gateway = create_autospec(
+            KocomGateway, instance=True, entry=types.SimpleNamespace(data=_CONVERTED), device_registry_id=None
+        )
         states = self.report("airquality_status")
         self.assertEqual(6, len(states))
         for state in states:
@@ -871,7 +886,9 @@ class ProtocolFixtureTests(unittest.TestCase):
                 self.assertEqual(SensorStateClass.MEASUREMENT, KocomSensor(gateway, state).state_class)
 
     def test_elevator_sensors_do_not_report_a_state_class(self):
-        gateway = create_autospec(KocomGateway, instance=True, host="test", device_registry_id=None)
+        gateway = create_autospec(
+            KocomGateway, instance=True, entry=types.SimpleNamespace(data=_CONVERTED), device_registry_id=None
+        )
         states = self.report("elevator_arrival")
         direction, floor = [state for state in states if state.platform == Platform.SENSOR]
         for state in (direction, floor):
@@ -1007,7 +1024,7 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(gateway_module, "AsyncConnection", _FakeConnection):
             self.gateway = KocomGateway(
                 create_autospec(HomeAssistant, instance=True),
-                create_autospec(ConfigEntry, instance=True, entry_id="entry"),
+                create_autospec(ConfigEntry, instance=True, entry_id="entry", data=_CONVERTED),
                 "test", 1,
             )
         self.entity_id = "climate.thermostat_1"
@@ -1148,10 +1165,11 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         gateway_module.AsyncConnection = _FakeConnection
         self.gateway = KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True),
+            create_autospec(ConfigEntry, instance=True, data=_CONVERTED),
             "test", 1,
         )
-        self.gateway.entry.data = types.MappingProxyType({})
+        self.gateway.entry.data = types.MappingProxyType(_CONVERTED)
+        carry_rooms(self.gateway)
         connection = self.gateway.conn
         assert isinstance(connection, _FakeConnection)
         self.connection: _FakeConnection = connection
@@ -1243,7 +1261,7 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.controller._dispatch_packet(_thermostat_frame(target, 20, room=room).raw)
 
     async def _restore_entity_entries(self, entries, last_states=None) -> None:
-        self.gateway.entry = create_autospec(ConfigEntry, instance=True, entry_id="entry")
+        self.gateway.entry = create_autospec(ConfigEntry, instance=True, entry_id="entry", data=_CONVERTED)
         registry = types.SimpleNamespace()
         restore_store = types.SimpleNamespace(last_states=last_states or {})
         with (
@@ -2262,7 +2280,7 @@ class ClimateBootstrapSafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_connected_restored_climate_is_commandable_but_unknown(self):
         gateway = create_autospec(KocomGateway, instance=True,
-            host="test",
+            entry=types.SimpleNamespace(data=_CONVERTED),
             device_registry_id="parent-registry-id",
             is_transport_available=lambda: True,
             is_device_state_confirmed=lambda _key: False,
@@ -2280,7 +2298,7 @@ class ClimateBootstrapSafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnected_climate_rejects_command(self):
         gateway = create_autospec(KocomGateway, instance=True,
-            host="test",
+            entry=types.SimpleNamespace(data=_CONVERTED),
             device_registry_id="parent-registry-id",
             is_transport_available=lambda: False,
             is_device_state_confirmed=lambda _key: False,
@@ -2313,7 +2331,7 @@ class EntityActionSafetyTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _gateway(result, available=True):
         return create_autospec(KocomGateway, instance=True,
-            host="test",
+            entry=types.SimpleNamespace(data=_CONVERTED),
             device_registry_id="parent-registry-id",
             controller=types.SimpleNamespace(_device_storage={}),
             is_device_available=lambda _key: available,
@@ -2388,9 +2406,11 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         events = []
 
         class FakeGateway:
-            def __init__(self, _hass, _entry, host, port):
+            def __init__(self, _hass, _entry, host, port, _index, converter_id):
                 self.host = host
                 self.port = port
+                self.converter_id = converter_id
+                self.controller = types.SimpleNamespace()
                 events.append(("gateway", host, port))
 
             async def async_get_entity_registry(self):
@@ -2412,7 +2432,7 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
         entry = create_autospec(ConfigEntry, instance=True,
             entry_id="entry-id", subentries={},
-            data={"host": "wallpad.local", "port": 8899},
+            data={"host": "wallpad.local", "port": 8899, "wallpad_id": "wallpad.local", "id": "wallpad.local"},
             async_on_unload=lambda callback: events.append(("unload", callback)),
         )
         hass = create_autospec(HomeAssistant, instance=True,
@@ -2423,7 +2443,7 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(integration_module, "KocomGateway", FakeGateway),
-            patch.object(integration_module.dr, "async_get", return_value=FakeDeviceRegistry()),
+            patch.object(functions_module.dr, "async_get", return_value=FakeDeviceRegistry()),
         ):
             self.assertTrue(await async_setup_entry(hass, entry))
 
@@ -2435,12 +2455,12 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 "identifiers": {("kocom_wallpad", "wallpad.local")},
                 "manufacturer": "KOCOM",
                 "model": "Kocom Wallpad",
-                "name": "Kocom Wallpad",
+                "name": "코콤 월패드",
             },
             parent_events[0][1],
         )
         self.assertLess(events.index(parent_events[0]), events.index("forward"))
-        self.assertEqual("Kocom Wallpad", parent_events[0][1]["name"])
+        self.assertEqual("코콤 월패드", parent_events[0][1]["name"])
         self.assertNotIn("wallpad.local", parent_events[0][1]["name"])
 
     async def test_parent_registration_failure_precedes_gateway_setup(self):
@@ -2469,7 +2489,7 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
         entry = create_autospec(ConfigEntry, instance=True,
             entry_id="entry-id", subentries={},
-            data={"host": "wallpad.local", "port": 8899},
+            data={"host": "wallpad.local", "port": 8899, "wallpad_id": "wallpad.local", "id": "wallpad.local"},
             async_on_unload=lambda callback: events.append(("unload", callback)),
         )
         hass = create_autospec(HomeAssistant, instance=True,
@@ -2481,7 +2501,7 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(integration_module, "KocomGateway", FakeGateway),
             patch.object(
-                integration_module.dr,
+                functions_module.dr,
                 "async_get",
                 return_value=FailingDeviceRegistry(),
             ),
@@ -2656,7 +2676,7 @@ class ChangeSourceGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
         self.gateway = KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True),
+            create_autospec(ConfigEntry, instance=True, data=_CONVERTED),
             "test", 1,
         )
         connection = self.gateway.conn
@@ -4336,7 +4356,7 @@ class SerialOpenRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
 
         gateway = KocomGateway(create_autospec(HomeAssistant, instance=True),
-                               create_autospec(ConfigEntry, instance=True), "/test-only", None)
+                               create_autospec(ConfigEntry, instance=True, data=_CONVERTED), "/test-only", None)
         with patch("serialx.open_serial_connection", side_effect=blocked):
             gateway._task_reader = asyncio.create_task(gateway._read_loop())
             await asyncio.wait_for(entered.wait(), 0.5)
@@ -4401,8 +4421,9 @@ class SerialExceptionRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     def start_sender(self, **entry_data: bool) -> tuple[KocomGateway, asyncio.Task]:
         gateway = KocomGateway(create_autospec(HomeAssistant, instance=True),
-                               create_autospec(ConfigEntry, instance=True), "/test-only", None)
+                               create_autospec(ConfigEntry, instance=True, data=_CONVERTED), "/test-only", None)
         gateway.entry.data = types.MappingProxyType(entry_data)
+        carry_rooms(gateway)
         gateway.conn = self.connection
         gateway._sync_connection_availability()
         idle = patch.object(gateway, "is_idle", return_value=True)

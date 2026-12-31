@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import IntEnum
+from typing import Any
 
-from homeassistant.const import Platform
+from homeassistant.const import CONF_NAME, Platform
 
 LOGGER = logging.getLogger(__package__)
 
@@ -26,6 +27,10 @@ PACKET_LEN = 21
 
 CONF_CUTOFF_RELEASE_AFTER_LIGHT = "cutoff_release_after_light"
 CONF_CONNECTED_DEVICES = "connected_devices"
+# Ids stay when an address changes: entity ids hang on them, not on an address.
+CONF_CONVERTERS = "converters"
+CONF_WALLPAD_ID = "wallpad_id"
+CONF_CONVERTER_ID = "id"
 CONF_ELEVATOR_LINE = "elevator_line"
 ELEVATOR_LINES = ("auto", "wallpad", "panel")
 CONF_ACK_WAIT = "ack_wait"
@@ -129,6 +134,26 @@ CONNECTED_DEVICE_OPTIONS = tuple(
     option for kind in CONNECTED_DEVICE_KINDS
     for option in ((kind, VIRTUAL_GASVALVE) if kind == "gasvalve" else (kind,))
 )
+
+
+def converters(data: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Return each converter's settings; the first one is stored at the top level."""
+    first = {key: value for key, value in data.items() if key not in (CONF_CONVERTERS, CONF_WALLPAD_ID)}
+    return [first, *data.get(CONF_CONVERTERS, ())]
+
+
+def with_converters(data: Mapping[str, Any], settings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Return the entry data with these converters; the wallpad's own id stays."""
+    first, *others = settings
+    return {
+        CONF_WALLPAD_ID: data[CONF_WALLPAD_ID], **first,
+        **({CONF_CONVERTERS: [dict(item) for item in others]} if others else {}),
+    }
+
+
+def converter_name(settings: Mapping[str, Any], index: int) -> str:
+    """Return the name shown for one converter."""
+    return settings.get(CONF_NAME) or f"변환기 {index + 1}"
 
 
 def elevator_line(data: object) -> str:

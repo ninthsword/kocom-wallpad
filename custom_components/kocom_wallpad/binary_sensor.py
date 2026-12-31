@@ -15,9 +15,10 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import gateways
+from . import running_converters
 from .const import DOMAIN, VIRTUAL_GASVALVE
 from .entity_base import KocomBaseEntity, setup_entities
+from .functions import wallpad_id
 from .gateway import KocomGateway
 from .models import DeviceState
 from .virtual_gasvalve import VirtualGasValve
@@ -29,14 +30,12 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up Kocom binary sensor platform."""
-    for gateway in gateways(hass, entry):
-        setup_entities(gateway, Platform.BINARY_SENSOR, KocomBinarySensor, async_add_entities)
-        async_add_entities([KocomConnectivity(gateway)], config_subentry_id=gateway.subentry_id)
+    state = running_converters(hass, entry)
+    setup_entities(state, Platform.BINARY_SENSOR, KocomBinarySensor, async_add_entities)
+    for gateway in tuple(state.running.values()):
+        async_add_entities([KocomConnectivity(gateway)])
         if gateway.virtual_gasvalve is not None:
-            async_add_entities(
-                [KocomVirtualGasValve(gateway, gateway.virtual_gasvalve)],
-                config_subentry_id=gateway.subentry_id,
-            )
+            async_add_entities([KocomVirtualGasValve(gateway, gateway.virtual_gasvalve)])
 
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.
@@ -68,19 +67,19 @@ class KocomVirtualGasValve(BinarySensorEntity):
 
     _attr_should_poll = False
     _attr_has_entity_name = True
-    _attr_name = None
+    _attr_translation_key = VIRTUAL_GASVALVE
     _attr_device_class = BinarySensorDeviceClass.OPENING
 
     def __init__(self, gateway: KocomGateway, valve: VirtualGasValve) -> None:
         """Initialize the host-scoped virtual device and entity."""
         self._valve = valve
-        identity = f"{VIRTUAL_GASVALVE}:{gateway.host}"
+        identity = f"{VIRTUAL_GASVALVE}:{gateway.converter_id}"
         self._attr_unique_id = identity
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, identity)},
             manufacturer="KOCOM",
             model="가스밸브 가상 단말기",
-            name=f"{gateway.line_name} 가스밸브 가상 단말기" if gateway.line_name else "가스밸브 가상 단말기",
+            name="가스밸브",
             # Setup registers the parent device before it creates entities.
             via_device_id=cast(str, gateway.device_registry_id),
         )
@@ -114,8 +113,11 @@ class KocomConnectivity(BinarySensorEntity):
     def __init__(self, gateway: KocomGateway) -> None:
         """Attach a host-scoped connectivity sensor to the gateway's parent device."""
         self._gateway = gateway
-        self._attr_unique_id = f"connectivity:{gateway.host}"
-        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, str(gateway.host))})
+        self._attr_unique_id = f"connectivity:{gateway.converter_id}"
+        if len(gateway.peers) > 1:
+            self._attr_translation_key = "converter_connectivity"
+            self._attr_translation_placeholders = {"converter": gateway.name}
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, wallpad_id(gateway.entry))})
 
     @callback
     def _handle_change(self) -> None:

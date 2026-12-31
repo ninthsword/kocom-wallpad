@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from types import MappingProxyType
 from typing import Any, cast
+from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.config_entries import (
@@ -13,14 +13,9 @@ from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
-    ConfigSubentry,
-    ConfigSubentryFlow,
-    SubentryFlowResult,
 )
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.selector import (
     EntitySelector,
     EntitySelectorConfig,
@@ -33,6 +28,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
 )
 
+from . import async_delete_converter, is_address_running
 from .boiler import DEFAULT_HEATING_STATE, boiler_sources
 from .const import (
     ACK_WAIT_RANGE,
@@ -43,12 +39,14 @@ from .const import (
     CONF_BOILER_POWER,
     CONF_BOILER_TARGET_HOLD,
     CONF_CONNECTED_DEVICES,
+    CONF_CONVERTER_ID,
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
     CONF_ELEVATOR_LINE,
     CONF_REPORT_WAIT,
     CONF_VIRTUAL_GASVALVE_CUT_ON,
     CONF_VIRTUAL_GASVALVE_CUT_RELAY,
     CONF_VIRTUAL_GASVALVE_MASTER,
+    CONF_WALLPAD_ID,
     CONNECTED_DEVICE_KINDS,
     CONNECTED_DEVICE_OPTIONS,
     DEFAULT_TCP_PORT,
@@ -58,10 +56,18 @@ from .const import (
     VIRTUAL_GASVALVE,
     VIRTUAL_GASVALVE_FIELDS,
     connected_devices,
+    converter_name,
+    converters,
     elevator_line,
     normalize_connected_devices,
     thermostat_wait_value,
     thermostat_waits,
+    with_converters,
+)
+from .functions import (
+    ENTRY_TITLE,
+    async_conflicting_rows,
+    async_take_rows,
 )
 from .virtual_gasvalve import is_switch_entity
 
@@ -71,6 +77,10 @@ _CONNECTED_DEVICES_SELECTOR = SelectSelector(SelectSelectorConfig(
     mode=SelectSelectorMode.LIST,
     translation_key=CONF_CONNECTED_DEVICES,
 ))
+
+_REMOVE = "remove_converter"
+# Keeps a converter apart from the actions in the list; an id can be any text.
+_CHOSEN = "converter:"
 
 _ELEVATOR_LINE_SELECTOR = SelectSelector(SelectSelectorConfig(
     options=list(ELEVATOR_LINES),
@@ -124,100 +134,68 @@ def _virtual_gasvalve_settings(
 
 
 def _configured(hass: HomeAssistant, host: str) -> bool:
+    """Return whether a converter uses this address, in storage or still running after a refused unload."""
     return any(
-        entry.data.get(CONF_HOST) == host
-        or any(line.data.get(CONF_HOST) == host for line in entry.subentries.values())
+        item.get(CONF_HOST) == host
         for entry in hass.config_entries.async_entries(DOMAIN)
-    )
+        # An entry that is not converted yet still stores its lines.
+        for item in (*converters(entry.data), *(line.data for line in entry.subentries.values()))
+    ) or is_address_running(hass, host)
 
 
-def _line_devices(
-    registry: dr.DeviceRegistry, source: ConfigEntry
-) -> list[tuple[dr.DeviceEntry, set[tuple[str, str]]]]:
-    """Pair each device of a separate entry with its identifiers below a line, parent first."""
-    host: str = source.data[CONF_HOST]
-    parent = (DOMAIN, host)
-    return sorted((
-        (device, {
-            (domain, value if (domain, value) == parent or value.endswith(f":{host}") else f"{value}:{host}")
-            for domain, value in device.identifiers
-        })
-        for device in dr.async_entries_for_config_entry(registry, source.entry_id)
-    ), key=lambda item: parent not in item[1])
-
-
-def _move_refusal(hass: HomeAssistant, source: ConfigEntry, entry: ConfigEntry) -> str | None:
-    """Return the abort reason when the source cannot become a line of the entry now."""
+def _merge_refusal(
+    hass: HomeAssistant, source: ConfigEntry, entry: ConfigEntry, chosen: Mapping[str, Any]
+) -> str | None:
+    """Return the abort reason when the source's converters cannot join the entry now."""
     if (
         entry.state is not ConfigEntryState.LOADED
         or hass.config_entries.async_get_entry(source.entry_id) is not source
         or source.disabled_by is not None
-        or source.subentries
-        # Waiting for it instead could deadlock with a move in the other direction.
+        # Waiting for it instead could deadlock with a merge in the other direction.
         or source.setup_lock.locked()
         or not source.state.recoverable
+        or source.minor_version < 2
+        # The user chose what the source held when the form was sent.
+        or source.data != chosen
     ):
-        return "move_failed"
-    registry = dr.async_get(hass)
-    # The line's setup registers its parent even when the source has no devices yet.
-    wanted = {(DOMAIN, source.data[CONF_HOST])}.union(
-        *(identifiers for _, identifiers in _line_devices(registry, source))
-    )
-    if any(
-        wanted & device.identifiers
-        for device in dr.async_entries_for_config_entry(registry, entry.entry_id)
-    ):
-        return "move_collision"
-    return None
+        return "merge_failed"
+    return "merge_conflict" if async_conflicting_rows(hass, source, entry) else None
 
 
-async def _async_move_entry(
+async def _async_merge_entry(
     hass: HomeAssistant, source: ConfigEntry, entry: ConfigEntry, name: str
 ) -> str:
-    """Turn a separate converter entry into a line, keeping its registry rows; return the abort reason."""
+    """Bring a separate entry's converters and registry rows into this one; return the abort reason."""
     manager = hass.config_entries
-    entities, registry = er.async_get(hass), dr.async_get(hass)
-    # Waits for a reload under way, and holds back the one for the new line until all is moved.
+    chosen = source.data
+    # Waits for a reload under way, and holds back the one below until all is moved.
     async with entry.setup_lock:
-        if refusal := _move_refusal(hass, source, entry):
+        if refusal := _merge_refusal(hass, source, entry, chosen):
             return refusal
         was_active = source.state is not ConfigEntryState.NOT_LOADED
         if not await manager.async_unload(source.entry_id):
-            return "move_failed"
+            return "merge_failed"
         # Let a change that queued behind the unload take the lock, so that it is seen here.
         await asyncio.sleep(0)
-        if refusal := _move_refusal(hass, source, entry):
+        if refusal := _merge_refusal(hass, source, entry, chosen):
             present = manager.async_get_entry(source.entry_id) is source
             if was_active and present and source.disabled_by is None:
                 manager.async_schedule_reload(source.entry_id)
             return refusal
         # No await from here to the removal, so nothing sees a half-moved converter.
-        host: str = source.data[CONF_HOST]
-        line = ConfigSubentry(
-            data=MappingProxyType(dict(source.data)), subentry_type="line", title=name, unique_id=host
-        )
-        manager.async_add_subentry(entry, line)
-        # Entities go first: Home Assistant deletes those left behind by a moved device.
-        for row in er.async_entries_for_config_entry(entities, source.entry_id):
-            entities.async_update_entity(
-                row.entity_id, config_entry_id=entry.entry_id, config_subentry_id=line.subentry_id
-            )
-        parent_id: str | None = None
-        for device, identifiers in _line_devices(registry, source):
-            registry.async_update_device(
-                device.id,
-                new_identifiers=identifiers,
-                # Setup lists them again; until then they could clash with a device of the
-                # receiving entry that Home Assistant split off a formerly shared one.
-                new_connections=set(),
-                new_config_entry_id=entry.entry_id,
-                new_config_subentry_id=line.subentry_id,
-                via_device_id=parent_id,
-            )
-            if (DOMAIN, host) in identifiers:
-                parent_id = device.id
+        first, *others = converters(source.data)
+        manager.async_update_entry(entry, data=with_converters(entry.data, [
+            *converters(entry.data), {**first, CONF_NAME: name}, *others,
+        ]))
+        async_take_rows(hass, source, entry)
         await manager.async_remove(source.entry_id)
-    return "moved"
+    manager.async_schedule_reload(entry.entry_id)
+    return "merged"
+
+
+def _is_full_form(values: Mapping[str, Any]) -> bool:
+    """Return whether the whole form was sent; the frontend leaves emptied fields out of it."""
+    return CONF_CONNECTED_DEVICES in values and CONF_VIRTUAL_GASVALVE_CUT_ON in values
 
 
 class _ConverterForm:
@@ -235,6 +213,13 @@ class _ConverterForm:
     def _validate_name(self, values: dict[str, Any]) -> None:
         if self.name_field and not values.get(CONF_NAME, "").strip():
             self.errors[CONF_NAME] = "invalid_name"
+
+    def validate_address(self, host: str, port: int | None) -> None:
+        if not host.strip():
+            self.errors[CONF_HOST] = "invalid_host"
+        # A serial path has no port.
+        if not host.startswith("/") and (type(port) is not int or not 1 <= port <= 65535):
+            self.errors[CONF_PORT] = "invalid_port"
 
     def _boiler_settings(
         self, values: dict[str, Any], errors: dict[str, str]
@@ -360,8 +345,7 @@ class _ConverterForm:
                 values.update({key: None for key in (
                     CONF_BOILER_POWER, CONF_BOILER_HEATING, CONF_BOILER_DHW,
                 )})
-            if CONF_CONNECTED_DEVICES in user_input and CONF_VIRTUAL_GASVALVE_CUT_ON in user_input:
-                # A full form omits a cleared entity picker, so it starts from no switch.
+            if _is_full_form(user_input):
                 values.update({CONF_VIRTUAL_GASVALVE_MASTER: None, CONF_VIRTUAL_GASVALVE_CUT_RELAY: None})
             values.update(user_input)
         self.malformed = malformed
@@ -437,13 +421,9 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
     """Config flow for Kocom Wallpad."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
-    @classmethod
-    @callback
-    def async_get_supported_subentry_types(
-        cls, config_entry: ConfigEntry
-    ) -> dict[str, type[ConfigSubentryFlow]]:
-        return {"line": LineFlow}
+    _converter: str | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -456,131 +436,178 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             self._abort_if_unique_id_configured()
             if _configured(self.hass, host):
                 return self.async_abort(reason="already_configured")
-            return self.async_create_entry(title=host, data=form.updates)
+            return self.async_create_entry(title=ENTRY_TITLE, data={
+                CONF_WALLPAD_ID: uuid4().hex, CONF_CONVERTER_ID: uuid4().hex, **form.updates,
+            })
         if user_input is not None:
             schema = self.add_suggested_values_to_schema(schema, user_input)
         return self.async_show_form(step_id="user", data_schema=schema, errors=form.errors)
+
+    def _entry(self) -> ConfigEntry | None:
+        """Return the entry being reconfigured, None when it was removed meanwhile."""
+        return self.hass.config_entries.async_get_entry(self._reconfigure_entry_id)
+
+    def _separate_entries(self) -> dict[str, ConfigEntry]:
+        """Return the other entries whose converters can join this one."""
+        return {
+            entry.entry_id: entry for entry in self.hass.config_entries.async_entries(
+                DOMAIN, include_ignore=False, include_disabled=False
+            )
+            if entry.entry_id != self._reconfigure_entry_id
+        }
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        entry = self._get_reconfigure_entry()
-        form = _ConverterForm(self.hass)
-        schema = form.reconfigure(entry.data, user_input)
-        if user_input is not None and not form.errors:
-            updates, malformed, data = form.updates, form.malformed, entry.data
-            if not updates:
-                return self.async_abort(reason="reconfigure_successful")
-            if removed := form.removed:
-                # Deselection removes the stored keys, which a merge cannot do.
-                return self.async_update_reload_and_abort(
-                    entry,
-                    data={
-                        **{key: value for key, value in data.items()
-                           if key not in malformed and key not in removed},
-                        **updates,
-                    },
-                    reload_even_if_entry_is_unchanged=False,
-                )
-            # Native equality treats numeric 0/1 as booleans. Remove
-            # malformed equivalents if the native merge would skip the write.
-            if malformed and all(data.get(key) == value for key, value in updates.items()):
-                self.hass.config_entries.async_update_entry(
-                    entry,
-                    data={key: value for key, value in data.items() if key not in malformed},
-                )
-            return self.async_update_reload_and_abort(
-                entry,
-                data_updates=updates,
-                reload_even_if_entry_is_unchanged=False,
-            )
-        schema = self.add_suggested_values_to_schema(schema, form.suggestions)
-        return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=form.errors)
-
-
-class LineFlow(ConfigSubentryFlow):
-    """Add, move in or edit one named converter."""
-
-    _offered = False
-
-    def _separate_entries(self) -> list[ConfigEntry]:
-        """Return the other entries that can become a line of this one."""
-        return [
-            entry for entry in self.hass.config_entries.async_entries(
-                DOMAIN, include_ignore=False, include_disabled=False
-            )
-            if entry.entry_id != self._entry_id and not entry.subentries
-        ]
-
-    async def async_step_source(
-        self, user_input: dict[str, Any] | None = None
-    ) -> SubentryFlowResult:
-        self._offered = True
-        return self.async_show_menu(step_id="source", menu_options=["user", "move"])
-
-    async def async_step_move(
-        self, user_input: dict[str, Any] | None = None
-    ) -> SubentryFlowResult:
-        errors: dict[str, str] = {}
+        """Choose a converter to edit, or how to bring in another one."""
+        if (entry := self._entry()) is None:
+            return self.async_abort(reason="entry_gone")
+        if entry.minor_version < 2:
+            return self.async_abort(reason="not_converted")
+        settings = converters(entry.data)
         if user_input is not None:
-            if user_input[CONF_NAME].strip():
-                # Either entry may have been removed while the form was open.
-                source = self.hass.config_entries.async_get_entry(user_input["entry"])
-                target = self.hass.config_entries.async_get_entry(self._entry_id)
-                if source is None or target is None:
-                    return self.async_abort(reason="move_failed")
-                return self.async_abort(
-                    reason=await _async_move_entry(self.hass, source, target, user_input[CONF_NAME])
-                )
-            errors[CONF_NAME] = "invalid_name"
-        schema = cast(Any, vol.Schema({
-            vol.Required(CONF_NAME): str,
-            vol.Required("entry"): SelectSelector(SelectSelectorConfig(options=[
-                SelectOptionDict(value=entry.entry_id, label=(
-                    entry.title if entry.title == entry.data[CONF_HOST]
-                    else f"{entry.title} ({entry.data[CONF_HOST]})"
-                )) for entry in self._separate_entries()
-            ])),
-        }))
+            choice = user_input["converter"]
+            if choice == "add":
+                return await self.async_step_add()
+            if choice == "merge":
+                return await self.async_step_merge()
+            self._converter = choice.removeprefix(_CHOSEN)
+            return await self.async_step_converter()
+        options = [
+            SelectOptionDict(
+                value=_CHOSEN + item[CONF_CONVERTER_ID], label=f"{converter_name(item, index)} ({item[CONF_HOST]})"
+            )
+            for index, item in enumerate(settings)
+        ]
+        options.append(SelectOptionDict(value="add", label="변환기 추가"))
+        if self._separate_entries():
+            options.append(SelectOptionDict(value="merge", label="다른 설정 항목의 변환기 합치기"))
+        return self.async_show_form(step_id="reconfigure", data_schema=cast(Any, vol.Schema({
+            vol.Required("converter", default=options[0]["value"]): SelectSelector(
+                # Translates the two actions; a converter keeps its label.
+                SelectSelectorConfig(options=options, mode=SelectSelectorMode.LIST, translation_key="converter")
+            ),
+        })))
+
+    def _save(self, entry: ConfigEntry, settings: list[Mapping[str, Any]]) -> ConfigFlowResult:
+        data = with_converters(entry.data, settings)
+        if data == entry.data:
+            return self.async_abort(reason="reconfigure_successful")
+        return self.async_update_reload_and_abort(entry, unique_id=settings[0][CONF_HOST], data=data)
+
+    async def async_step_converter(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Edit or remove one converter."""
+        if (entry := self._entry()) is None:
+            return self.async_abort(reason="entry_gone")
+        settings = converters(entry.data)
+        index = next(
+            (i for i, item in enumerate(settings) if item[CONF_CONVERTER_ID] == self._converter), None
+        )
+        if index is None:
+            return self.async_abort(reason="converter_gone")
+        current = settings[index]
+        shown = {
+            CONF_NAME: converter_name(current, index),
+            CONF_HOST: current[CONF_HOST],
+            CONF_PORT: current.get(CONF_PORT) or DEFAULT_TCP_PORT,
+        }
+        if user_input is not None:
+            if user_input.pop(_REMOVE, False):
+                if refusal := await async_delete_converter(self.hass, entry, current[CONF_CONVERTER_ID]):
+                    return self.async_abort(reason=refusal)
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                return self.async_abort(reason="reconfigure_successful")
+            emptied = {CONF_NAME: "", CONF_HOST: "", CONF_PORT: None}
+            user_input = {**(emptied if _is_full_form(user_input) else shown), **user_input}
+        form = _ConverterForm(self.hass, named=True)
+        schema = form.reconfigure(current, user_input)
+        if user_input is not None:
+            host, port = user_input[CONF_HOST], user_input[CONF_PORT]
+            form.validate_address(host, port)
+            if host != current[CONF_HOST] and CONF_HOST not in form.errors and _configured(self.hass, host):
+                form.errors[CONF_HOST] = "already_configured"
+            if not form.errors:
+                # Deselection removes the stored keys, which a merge cannot do.
+                kept = {key: value for key, value in current.items()
+                        if key not in form.malformed and key not in form.removed}
+                changed = {**kept, **form.updates}
+                if user_input[CONF_NAME] != shown[CONF_NAME]:
+                    changed[CONF_NAME] = user_input[CONF_NAME]
+                if (host, port) != (shown[CONF_HOST], shown[CONF_PORT]):
+                    changed.update({CONF_HOST: host, CONF_PORT: None if host.startswith("/") else port})
+                replaced = [changed if item is current else item for item in settings]
+                # Native equality treats numeric 0/1 as booleans. Remove
+                # malformed equivalents if the native merge would skip the write.
+                if form.malformed and with_converters(entry.data, replaced) == entry.data:
+                    self.hass.config_entries.async_update_entry(
+                        entry, data=with_converters(
+                            entry.data, [kept if item is current else item for item in settings]
+                        )
+                    )
+                return self._save(entry, replaced)
+        fields: dict[Any, Any] = {
+            vol.Optional(CONF_NAME): str,
+            vol.Optional(CONF_HOST): str,
+            vol.Optional(CONF_PORT): int,
+            **{key: value for key, value in schema.schema.items() if key != CONF_NAME},
+        }
+        if len(settings) > 1:
+            fields[vol.Optional(_REMOVE, default=False)] = bool
         return self.async_show_form(
-            step_id="move",
-            data_schema=self.add_suggested_values_to_schema(schema, user_input),
-            errors=errors,
+            step_id="converter",
+            data_schema=self.add_suggested_values_to_schema(
+                cast(Any, vol.Schema(fields)), {**shown, **form.suggestions}
+            ),
+            errors=form.errors,
         )
 
-    async def async_step_user(
+    async def async_step_add(
         self, user_input: dict[str, Any] | None = None
-    ) -> SubentryFlowResult:
-        if user_input is None and not self._offered and self._separate_entries():
-            return await self.async_step_source()
+    ) -> ConfigFlowResult:
+        """Add one named converter."""
+        if (entry := self._entry()) is None:
+            return self.async_abort(reason="entry_gone")
         form = _ConverterForm(self.hass, named=True)
         schema = form.initial(user_input)
         if user_input is not None:
             if form.updates:
-                host = form.updates[CONF_HOST]
-                if _configured(self.hass, host):
+                if _configured(self.hass, form.updates[CONF_HOST]):
                     return self.async_abort(reason="already_configured")
-                return self.async_create_entry(
-                    title=user_input[CONF_NAME], unique_id=host, data=form.updates
-                )
+                return self._save(entry, [
+                    *converters(entry.data),
+                    {CONF_CONVERTER_ID: uuid4().hex, CONF_NAME: user_input[CONF_NAME], **form.updates},
+                ])
             schema = self.add_suggested_values_to_schema(schema, user_input)
-        return self.async_show_form(step_id="user", data_schema=schema, errors=form.errors)
+        return self.async_show_form(step_id="add", data_schema=schema, errors=form.errors)
 
-    async def async_step_reconfigure(
+    async def async_step_merge(
         self, user_input: dict[str, Any] | None = None
-    ) -> SubentryFlowResult:
-        entry = self._get_entry()
-        line = self._get_reconfigure_subentry()
-        form = _ConverterForm(self.hass, named=True)
-        schema = form.reconfigure(line.data, user_input)
-        if user_input is not None and not form.errors:
-            title = user_input[CONF_NAME]
-            if title != line.title or form.updates:
-                data = {key: value for key, value in line.data.items() if key not in form.removed}
-                self.hass.config_entries.async_update_subentry(
-                    entry, line, title=title, data={**data, **form.updates}
-                )
-            return self.async_abort(reason="reconfigure_successful")
-        form.suggestions.setdefault(CONF_NAME, line.title)
-        schema = self.add_suggested_values_to_schema(schema, form.suggestions)
-        return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=form.errors)
+    ) -> ConfigFlowResult:
+        """Bring in the converters of another entry with their entities."""
+        errors: dict[str, str] = {}
+        sources = self._separate_entries()
+        if (entry := self._entry()) is None or not sources:
+            return self.async_abort(reason="merge_failed")
+        if user_input is not None:
+            if user_input[CONF_NAME].strip():
+                source = sources.get(user_input["entry"])
+                return self.async_abort(reason="merge_failed" if source is None else await _async_merge_entry(
+                    self.hass, source, entry, user_input[CONF_NAME]
+                ))
+            errors[CONF_NAME] = "invalid_name"
+        schema = cast(Any, vol.Schema({
+            vol.Required(CONF_NAME): str,
+            vol.Required("entry"): SelectSelector(SelectSelectorConfig(options=[
+                SelectOptionDict(value=key, label=(
+                    other.title if other.title == other.data[CONF_HOST]
+                    else f"{other.title} ({other.data[CONF_HOST]})"
+                )) for key, other in sources.items()
+            ])),
+        }))
+        return self.async_show_form(
+            step_id="merge",
+            data_schema=self.add_suggested_values_to_schema(schema, user_input),
+            errors=errors,
+        )

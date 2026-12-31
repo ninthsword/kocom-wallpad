@@ -39,6 +39,7 @@ def _run_real_ha_tests():
     from homeassistant.core import HomeAssistant
     from homeassistant.data_entry_flow import AbortFlow, FlowResultType, InvalidData
     from homeassistant.helpers import frame
+    from homeassistant.util.hass_dict import HassDict
 
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
@@ -51,11 +52,13 @@ def _run_real_ha_tests():
         CONF_BOILER_HEATING_STATE,
         CONF_BOILER_POWER,
         CONF_BOILER_TARGET_HOLD,
+        CONF_CONVERTER_ID,
         CONF_CUTOFF_RELEASE_AFTER_LIGHT,
         CONF_REPORT_WAIT,
         CONF_VIRTUAL_GASVALVE_CUT_ON,
         CONF_VIRTUAL_GASVALVE_CUT_RELAY,
         CONF_VIRTUAL_GASVALVE_MASTER,
+        CONF_WALLPAD_ID,
         DOMAIN,
     )
     from custom_components.kocom_wallpad.gateway import KocomGateway
@@ -95,6 +98,7 @@ def _run_real_ha_tests():
             self.flow.hass = create_autospec(HomeAssistant, instance=True)
             self.manager = create_autospec(ConfigEntries, instance=True)
             self.flow.hass.config_entries = self.manager
+            self.flow.hass.data = HassDict()
             self.manager.async_entry_for_domain_unique_id.return_value = None
             self.unique_id = AsyncMock(wraps=self.flow.async_set_unique_id)
             self.flow.async_set_unique_id = self.unique_id
@@ -115,6 +119,13 @@ def _run_real_ha_tests():
             )
             loop_probe.start()
             self.addCleanup(loop_probe.stop)
+
+        def created_data(self, result):
+            """Return the created settings after their two fresh ids."""
+            data = dict(result.get("data") or {})
+            ids = data.pop(CONF_WALLPAD_ID), data.pop(CONF_CONVERTER_ID)
+            self.assertEqual(4, len({*ids, data["host"], ""}))
+            return data
 
         async def test_initial_form(self):
             result = await self.flow.async_step_user()
@@ -172,7 +183,7 @@ def _run_real_ha_tests():
                 **initial, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False, connected_key: device_kinds,
                 CONF_BOILER_POWER: "sensor.boiler", CONF_BOILER_HEATING: "binary_sensor.heating",
                 CONF_BOILER_HEATING_STATE: "heating", CONF_BOILER_DHW: None,
-            }, result.get("data"))
+            }, self.created_data(result))
 
         async def test_virtual_gasvalve_setup_validates_and_stores_only_while_selected(self):
             master, relay = CONF_VIRTUAL_GASVALVE_MASTER, CONF_VIRTUAL_GASVALVE_CUT_RELAY
@@ -201,7 +212,7 @@ def _run_real_ha_tests():
             self.assertEqual({
                 **selected, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False,
                 master: "switch.fire_breaker", relay: "switch.induction", CONF_VIRTUAL_GASVALVE_CUT_ON: True,
-            }, result.get("data"))
+            }, self.created_data(result))
             # Without the option the three values are never written.
             result = await self.flow.async_step_user({
                 "host": "other.example", "port": 8899, master: "switch.fire_breaker",
@@ -210,7 +221,7 @@ def _run_real_ha_tests():
             self.assertEqual({
                 "host": "other.example", "port": 8899, CONF_CUTOFF_RELEASE_AFTER_LIGHT: False,
                 connected_key: device_kinds,
-            }, result.get("data"))
+            }, self.created_data(result))
 
         async def test_invalid_fields_do_not_set_unique_id(self):
             for host, port, errors in (
@@ -262,11 +273,11 @@ def _run_real_ha_tests():
                 with self.subTest(host=host, port=port):
                     result = await self.flow.async_step_user({"host": host, "port": port})
                     self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
-                    self.assertEqual(host, result.get("title"))
+                    self.assertEqual("코콤 월패드", result.get("title"))
                     self.assertEqual({
                         "host": host, "port": expected_port, "cutoff_release_after_light": False,
                         connected_key: device_kinds,
-                    }, result.get("data"))
+                    }, self.created_data(result))
                     self.unique_id.assert_awaited_with(host)
                     self.assertEqual(host, self.flow.context.get("unique_id"))
 
@@ -307,7 +318,7 @@ def _run_real_ha_tests():
                 ):
                     self.assertTrue(config["error"][key])
                 self.assertEqual("연결된 장치를 하나 이상 선택하세요.", config["error"]["no_connected_devices"])
-                for step in ("user", "reconfigure"):
+                for step in ("user", "converter", "add"):
                     field = config["step"][step]
                     self.assertEqual("연결된 장치", field["data"][connected_key])
                     self.assertIn("디밍 조명과 일괄소등", field["data_description"][connected_key])
@@ -315,35 +326,36 @@ def _run_real_ha_tests():
                 self.assertEqual(line_labels, translation["selector"][line_key]["options"])
                 self.assertIn("엘리베이터 통신 방식", config["error"]["invalid_elevator_line"])
                 self.assertEqual(device_labels, translation["selector"][connected_key]["options"])
-                reconfigure = config["step"]["reconfigure"]
+                reconfigure = config["step"]["converter"]
                 self.assertEqual("단말기 확인 응답 대기", reconfigure["data"][CONF_ACK_WAIT])
                 self.assertEqual("단말기 상태 보고 대기", reconfigure["data"][CONF_REPORT_WAIT])
                 self.assertIn("기본값은 1초", reconfigure["data_description"][CONF_ACK_WAIT])
                 self.assertIn("기본값은 5초", reconfigure["data_description"][CONF_REPORT_WAIT])
                 self.assertEqual("설정을 저장했습니다.", config["abort"]["reconfigure_successful"])
 
-        def test_line_translations_cover_both_forms(self):
-            sections = []
+        def test_converter_translations_cover_every_form(self):
             for language in ("en", "ko"):
                 locale = root / "custom_components" / DOMAIN / "translations" / f"{language}.json"
-                texts = json.loads(locale.read_text(encoding="utf-8"))
-                line = texts["config_subentries"]["line"]
-                sections.append(texts["config_subentries"])
-                self.assertEqual("회선", line["entry_type"])
-                self.assertTrue(texts["config"]["abort"]["already_configured"])
-                self.assertTrue(line["abort"]["already_configured"])
-                self.assertTrue(line["abort"]["reconfigure_successful"])
-                self.assertEqual("회선 이름을 입력하세요.", line["error"]["invalid_name"])
-                self.assertEqual({*texts["config"]["error"], "invalid_name"}, set(line["error"]))
-                for step in ("user", "reconfigure"):
-                    self.assertTrue(line["initiate_flow"][step])
-                    self.assertTrue(line["step"][step]["title"])
-                    self.assertEqual("회선 이름", line["step"][step]["data"]["name"])
-                    self.assertEqual({"name", *texts["config"]["step"][step]["data"]},
-                                     set(line["step"][step]["data"]))
-                    self.assertEqual(set(texts["config"]["step"][step]["data_description"]),
-                                     set(line["step"][step]["data_description"]))
-            self.assertEqual(*sections)
+                text = locale.read_text(encoding="utf-8")
+                self.assertNotIn("회선", text)
+                texts = json.loads(text)
+                self.assertNotIn("config_subentries", texts)
+                config = texts["config"]
+                steps = config["step"]
+                self.assertEqual({"user", "reconfigure", "converter", "add", "merge"}, set(steps))
+                for step in ("reconfigure", "converter", "add", "merge"):
+                    self.assertTrue(steps[step]["title"])
+                self.assertEqual({"name", *steps["user"]["data"]}, set(steps["add"]["data"]))
+                self.assertEqual(
+                    {*steps["add"]["data"], CONF_ACK_WAIT, CONF_REPORT_WAIT, "remove_converter"},
+                    set(steps["converter"]["data"]),
+                )
+                self.assertLessEqual(set(steps["user"]["data_description"]), set(steps["converter"]["data_description"]))
+                self.assertEqual("변환기 이름을 입력하세요.", config["error"]["invalid_name"])
+                for key in ("entry_gone", "converter_gone", "last_converter", "not_converted", "merged", "merge_failed",
+                            "merge_conflict", "already_configured"):
+                    self.assertRegex(config["abort"][key], "[가-힣]")
+                self.assertRegex(config["error"]["already_configured"], "[가-힣]")
 
     class NativeReconfigureTests(unittest.IsolatedAsyncioTestCase):
         async def asyncSetUp(self):
@@ -360,9 +372,12 @@ def _run_real_ha_tests():
             self.reload = self.reload_patch.start()
             self.addCleanup(self.reload_patch.stop)
             self.entry = ConfigEntry(
-                version=1, minor_version=1, domain=DOMAIN, source="user",
+                version=1, minor_version=2, domain=DOMAIN, source="user",
                 title="Original title", unique_id="WallPad.Example ",
-                data={"host": "WallPad.Example ", "port": 8899, "other": "retained"},
+                data={
+                    "host": "WallPad.Example ", "port": 8899, "other": "retained",
+                    CONF_WALLPAD_ID: "wallpad", CONF_CONVERTER_ID: "first",
+                },
                 options={"existing": "option"}, discovery_keys=MappingProxyType({}),
                 subentries_data=None,
             )
@@ -370,6 +385,7 @@ def _run_real_ha_tests():
             self.flow = KocomConfigFlow()
             self.flow.hass = self.hass
             self.flow.context = {"source": "reconfigure", "entry_id": self.entry.entry_id}
+            self.flow._converter = "first"
 
         async def asyncTearDown(self):
             await self.hass.async_block_till_done()
@@ -383,9 +399,21 @@ def _run_real_ha_tests():
             self.assertEqual("retained", self.entry.data["other"])
             self.assertEqual({"existing": "option"}, self.entry.options)
 
-        async def open_reconfigure(self):
+        def schema(self, form):
+            schema = form.get("data_schema")
+            assert schema is not None
+            return schema
+
+        async def open_list(self):
             context = ConfigFlowContext(source="reconfigure", entry_id=self.entry.entry_id)
-            return await self.hass.config_entries.flow.async_init(DOMAIN, context=context)
+            form = await self.hass.config_entries.flow.async_init(DOMAIN, context=context)
+            self.assertEqual("reconfigure", form.get("step_id"))
+            return form
+
+        async def open_reconfigure(self, converter="first"):
+            return await self.submit(await self.open_list(), {
+                "converter": converter if converter == "add" else f"converter:{converter}",
+            })
 
         async def submit(self, form, data):
             return await self.hass.config_entries.flow.async_configure(form["flow_id"], data)
@@ -395,12 +423,13 @@ def _run_real_ha_tests():
             schema = form.get("data_schema")
             assert schema is not None
             self.assertEqual(
-                [connected_key, self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, line_key, *boiler_fields, *virtual_fields],
+                ["name", "host", "port", connected_key, self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, line_key, *boiler_fields, *virtual_fields],
                 list(map(str, schema.schema)),
             )
             assert_device_selector(self, schema)
             self.assertEqual(
-                {connected_key: device_kinds if devices is None else devices,
+                {"name": "변환기 1", "host": "WallPad.Example ", "port": 8899,
+                 connected_key: device_kinds if devices is None else devices,
                  line_key: "auto", self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report,
                  CONF_BOILER_TARGET_HOLD: False, CONF_BOILER_HEATING_STATE: "heating",
                  CONF_VIRTUAL_GASVALVE_CUT_ON: True},
@@ -415,18 +444,18 @@ def _run_real_ha_tests():
                 self.assertIsNone(selector.config.get("min"))
                 self.assertIsNone(selector.config.get("max"))
 
-        async def test_line_forms_and_host_conflicts(self):
-            flows = self.manager.subentries
-
-            async def submit_line(form, values):
-                return await flows.async_configure(form["flow_id"], values)
-
-            handler = (self.entry.entry_id, "line")
-            form = await flows.async_init(handler, context={"source": "user"})
-            schema = form.get("data_schema")
-            assert schema is not None
+        async def test_converter_forms_and_host_conflicts(self):
+            original = dict(self.entry.data)
+            form = await self.open_list()
+            selector = self.schema(form).schema["converter"]
+            self.assertEqual(
+                [("converter:first", "변환기 1 (WallPad.Example )"), ("add", "변환기 추가")],
+                [(option["value"], option["label"]) for option in selector.config["options"]],
+            )
+            form = await self.submit(form, {"converter": "add"})
+            schema = self.schema(form)
             assert_device_selector(self, schema)
-            payload = {"name": "조명", "host": "line.invalid"}
+            payload = {"name": "조명", "host": "second.invalid"}
             defaults = schema(payload)
             self.assertEqual({**payload, "port": 8899, connected_key: device_kinds,
                               self.key: False, line_key: "auto", CONF_VIRTUAL_GASVALVE_CUT_ON: True},
@@ -450,48 +479,79 @@ def _run_real_ha_tests():
                 ({CONF_BOILER_TARGET_HOLD: True, CONF_BOILER_POWER: "sensor.power",
                   CONF_BOILER_HEATING: "sensor.power"}, {CONF_BOILER_HEATING: "duplicate_boiler_source"}),
             ):
-                result = await submit_line(form, {**payload, **invalid})
+                result = await self.submit(form, {**payload, **invalid})
                 self.assertEqual(errors, result.get("errors"))
-                self.assertFalse(self.entry.subentries)
-            result = await submit_line(form, payload)
-            self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
-            (key,) = self.entry.subentries
-            line = self.entry.subentries[key]
-            self.assertEqual("조명", line.title)
-            self.assertEqual("line.invalid", line.unique_id)
-            self.assertEqual(device_kinds, line.data[connected_key])
-            self.assertNotIn("name", line.data)
-            for host in (self.entry.data["host"], line.data["host"]):
-                form = await flows.async_init(handler, context={"source": "user"})
-                result = await submit_line(form, {**payload, "host": host})
+                self.assertEqual(original, self.entry.data)
+            result = await self.submit(form, payload)
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.reload.assert_called_once_with(self.entry.entry_id)
+            (second,) = self.entry.data["converters"]
+            key = second[CONF_CONVERTER_ID]
+            self.assertEqual({**payload, "port": 8899, connected_key: device_kinds, self.key: False,
+                              line_key: "auto", CONF_CONVERTER_ID: key}, second)
+            self.assertNotIn(key, ("first", "second.invalid"))
+            stored = dict(self.entry.data)
+            self.reload.reset_mock()
+            for host in (self.entry.data["host"], second["host"]):
+                form = await self.open_reconfigure("add")
+                result = await self.submit(form, {**payload, "host": host})
                 self.assertEqual("already_configured", result.get("reason"))
             parent = await self.manager.flow.async_init(DOMAIN, context=ConfigFlowContext(source="user"))
-            result = await self.submit(parent, {"host": line.data["host"]})
+            result = await self.submit(parent, {"host": second["host"]})
             self.assertEqual("already_configured", result.get("reason"))
             self.assertEqual([self.entry], self.manager.async_entries(DOMAIN))
-            self.assertEqual({key: line}, self.entry.subentries)
-            form = await flows.async_init(handler, context={"source": "reconfigure", "subentry_id": key})
-            schema = form.get("data_schema")
-            assert schema is not None
-            self.assertNotIn("host", schema.schema)
-            self.assertNotIn("port", schema.schema)
+            form = await self.open_reconfigure(key)
+            schema = self.schema(form)
             assert_device_selector(self, schema)
+            self.assertIn("remove_converter", schema.schema)
             suggestions = {str(k): k.description["suggested_value"] for k in schema.schema if k.description}
-            self.assertEqual(("조명", 1.0, 5.0), tuple(suggestions[k] for k in ("name", CONF_ACK_WAIT, CONF_REPORT_WAIT)))
+            self.assertEqual(("조명", "second.invalid", 8899, 1.0, 5.0), tuple(
+                suggestions[k] for k in ("name", "host", "port", CONF_ACK_WAIT, CONF_REPORT_WAIT)
+            ))
+            full_form = {connected_key: device_kinds, CONF_VIRTUAL_GASVALVE_CUT_ON: True}
             for invalid, errors in (
                 ({"name": " ", connected_key: []}, {"name": "invalid_name", connected_key: "no_connected_devices"}),
+                ({"host": " ", "port": 0}, {"host": "invalid_host", "port": "invalid_port"}),
+                ({"port": 65536}, {"port": "invalid_port"}),
+                ({"host": "WallPad.Example "}, {"host": "already_configured"}),
+                # The frontend leaves emptied fields out of a full form.
+                (full_form, {"name": "invalid_name", "host": "invalid_host", "port": "invalid_port"}),
                 ({CONF_ACK_WAIT: 0, CONF_REPORT_WAIT: 11},
                  {CONF_ACK_WAIT: "invalid_ack_wait", CONF_REPORT_WAIT: "invalid_report_wait"}),
                 ({CONF_ACK_WAIT: 3, CONF_REPORT_WAIT: 2}, {CONF_REPORT_WAIT: "report_wait_shorter_than_ack_wait"}),
             ):
-                result = await submit_line(form, {"name": "조명", **invalid})
-                self.assertEqual(errors, result.get("errors"))
-                self.assertIs(line, self.entry.subentries[key])
-            result = await submit_line(form, {"name": "난방", connected_key: ["thermostat"]})
+                with self.subTest(invalid=invalid):
+                    result = await self.submit(form, invalid)
+                    self.assertEqual(errors, result.get("errors"))
+                    self.assertEqual(stored, self.entry.data)
+            self.reload.assert_not_called()
+            result = await self.submit(form, {"name": "난방", connected_key: ["thermostat"]})
             self.assertEqual("reconfigure_successful", result.get("reason"))
-            self.assertEqual("난방", self.entry.subentries[key].title)
-            self.assertEqual(["thermostat"], self.entry.subentries[key].data[connected_key])
+            self.reload.assert_called_once_with(self.entry.entry_id)
+            (second,) = self.entry.data["converters"]
+            self.assertEqual(("난방", ["thermostat"], "second.invalid", key), tuple(
+                second[k] for k in ("name", connected_key, "host", CONF_CONVERTER_ID)
+            ))
             self.assert_identity()
+
+        async def test_serial_and_tcp_addresses_replace_each_other(self):
+            for submission, stored in (
+                ({"host": "/dev/ttyUSB0"}, ("/dev/ttyUSB0", None)),
+                ({"port": 1}, ("/dev/ttyUSB0", None)),
+                ({"host": "tcp.invalid", "port": 8900}, ("tcp.invalid", 8900)),
+            ):
+                result = await self.submit(await self.open_reconfigure(), submission)
+                self.assertEqual("reconfigure_successful", result.get("reason"))
+                self.assertEqual(stored, (self.entry.data["host"], self.entry.data["port"]))
+                self.assertEqual(stored[0], self.entry.unique_id)
+            self.assertEqual(2, self.reload.call_count)
+            self.assertEqual(("wallpad", "first"), (self.entry.data[CONF_WALLPAD_ID], self.entry.data[CONF_CONVERTER_ID]))
+
+        async def test_entry_that_is_not_converted_yet_is_not_changed(self):
+            self.manager.async_update_entry(self.entry, minor_version=1)
+            context = ConfigFlowContext(source="reconfigure", entry_id=self.entry.entry_id)
+            result = await self.manager.flow.async_init(DOMAIN, context=context)
+            self.assertEqual("not_converted", result.get("reason"))
 
         async def test_managed_setup_requires_a_selection_and_saves_ordered_ids(self):
             form = await self.manager.flow.async_init(DOMAIN, context=ConfigFlowContext(source="user"))
@@ -519,7 +579,9 @@ def _run_real_ha_tests():
                 self.assertEqual("auto", created.data[line_key])
 
         async def test_elevator_only_edit_preserves_legacy_data(self):
-            original = {"host": "WallPad.Example ", "port": 8899}
+            original = {
+                "host": "WallPad.Example ", "port": 8899, CONF_WALLPAD_ID: "wallpad", CONF_CONVERTER_ID: "first",
+            }
             self.manager.async_update_entry(self.entry, data=original)
             self.reload.reset_mock()
             form = await self.open_reconfigure()
@@ -527,7 +589,7 @@ def _run_real_ha_tests():
                 with self.assertRaises(InvalidData) as rejected:
                     await self.submit(form, {line_key: "other"})
                 self.assertIn(line_key, f"{rejected.exception} {rejected.exception.__context__}")
-                result = await self.flow.async_step_reconfigure({line_key: "other"})
+                result = await self.flow.async_step_converter({line_key: "other"})
                 self.assertEqual({line_key: "invalid_elevator_line"}, result.get("errors"))
                 await self.submit(form, {line_key: "auto"})
                 update.assert_not_called()
@@ -663,6 +725,7 @@ def _run_real_ha_tests():
             original = dict(self.entry.data)
             required = "virtual_gasvalve_switch_required"
             selected = {connected_key: ["light", "virtual_gasvalve"]}
+            address = {"name": "변환기 1", "host": "WallPad.Example ", "port": 8899}
             form = await self.open_reconfigure()
             for submission, errors in (
                 (selected, {master: required, relay: required}),
@@ -677,7 +740,7 @@ def _run_real_ha_tests():
                     self.assertEqual(original, self.entry.data)
                     self.reload.assert_not_called()
             result = await self.submit(form, {
-                **selected, master: "switch.fire_breaker", relay: "switch.induction", cut_on: False,
+                **address, **selected, master: "switch.fire_breaker", relay: "switch.induction", cut_on: False,
             })
             self.assertEqual("reconfigure_successful", result.get("reason"))
             self.assertEqual(
@@ -715,24 +778,24 @@ def _run_real_ha_tests():
             stored = dict(self.entry.data)
             for emptied in ("", None):
                 with self.subTest(emptied=emptied):
-                    result = await self.flow.async_step_reconfigure({master: emptied})
+                    result = await self.flow.async_step_converter({master: emptied})
                     self.assertEqual({master: required}, result.get("errors"))
                     self.assertEqual(stored, self.entry.data)
-            result = await self.flow.async_step_reconfigure({
+            result = await self.flow.async_step_converter({
                 master: "switch.fire_breaker", relay: "switch.induction_2", cut_on: 1,
             })
             self.assertEqual({cut_on: "invalid_virtual_gasvalve_cut_on"}, result.get("errors"))
             self.assertEqual(stored, self.entry.data)
-            # A full form (it always carries the polarity and the device list) omits a
+            # A full form (it always carries the address, the polarity and the device list) omits a
             # cleared picker; the omitted switch is a field error, not the stored one.
             with patch.object(self.manager, "async_update_entry", wraps=self.manager.async_update_entry) as update:
                 for omitted, picker in (
                     (master, {relay: "switch.induction_2"}),
                     (relay, {master: "switch.fire_breaker"}),
                 ):
-                    full_form = {**selected, **picker, cut_on: False}
+                    full_form = {**address, **selected, **picker, cut_on: False}
                     with self.subTest(full_form=full_form):
-                        result = await self.flow.async_step_reconfigure(full_form)
+                        result = await self.flow.async_step_converter(full_form)
                         self.assertEqual({omitted: required}, result.get("errors"))
                         self.assertEqual(stored, self.entry.data)
                 update.assert_not_called()
@@ -787,7 +850,7 @@ def _run_real_ha_tests():
             for value in (True, True, False, False):
                 before = self.entry.data.get(self.key)
                 self.reload.reset_mock()
-                result = await self.flow.async_step_reconfigure({self.key: value})
+                result = await self.flow.async_step_converter({self.key: value})
                 self.assertEqual(FlowResultType.ABORT, result.get("type"))
                 self.assertEqual("reconfigure_successful", result.get("reason"))
                 self.assertIs(value, self.entry.data[self.key])
@@ -807,7 +870,7 @@ def _run_real_ha_tests():
                 })
                 self.manager.async_update_entry(self.entry, data={**self.entry.data, self.key: stored})
                 self.reload.reset_mock()
-                await self.flow.async_step_reconfigure({self.key: selected})
+                await self.flow.async_step_converter({self.key: selected})
                 self.assertIs(selected, self.entry.data[self.key])
                 self.reload.assert_called_once_with(self.entry.entry_id)
                 self.assert_identity()
@@ -817,11 +880,11 @@ def _run_real_ha_tests():
                 self.manager.async_update_entry(self.entry, data={**self.entry.data, self.key: value})
                 self.reload.reset_mock()
                 original = dict(self.entry.data)
-                form = await self.flow.async_step_reconfigure()
+                form = await self.flow.async_step_converter()
                 self.assert_form(form, value, 1.0, 5.0)
                 self.assertEqual(original, self.entry.data)
                 self.reload.assert_not_called()
-                await self.flow.async_step_reconfigure({})
+                await self.flow.async_step_converter({})
                 self.assertIs(value, self.entry.data[self.key])
                 self.reload.assert_not_called()
                 self.assert_identity()
@@ -829,11 +892,11 @@ def _run_real_ha_tests():
         async def test_legacy_and_malformed_values_default_off_and_submissions_reject(self):
             for value in (None, 1, "true"):
                 self.manager.async_update_entry(self.entry, data={**self.entry.data, self.key: value})
-                form = await self.flow.async_step_reconfigure()
+                form = await self.flow.async_step_converter()
                 self.assert_form(form, False, 1.0, 5.0)
                 original = dict(self.entry.data)
                 for invalid in (None, 0, 1, "true", "false"):
-                    result = await self.flow.async_step_reconfigure({self.key: invalid})
+                    result = await self.flow.async_step_converter({self.key: invalid})
                     self.assertEqual({self.key: "invalid_cutoff_release"}, result.get("errors"))
                     self.assertEqual(original, self.entry.data)
                     self.reload.assert_not_called()
@@ -843,9 +906,9 @@ def _run_real_ha_tests():
             self.manager.async_update_entry(self.entry, data={
                 **self.entry.data, self.key: False, CONF_ACK_WAIT: True, CONF_REPORT_WAIT: 5.0,
             })
-            form = await self.flow.async_step_reconfigure()
+            form = await self.flow.async_step_converter()
             self.assert_form(form, False, 1.0, 5.0)
-            result = await self.flow.async_step_reconfigure({})
+            result = await self.flow.async_step_converter({})
             self.assertEqual("reconfigure_successful", result.get("reason"))
             self.assertIs(type(self.entry.data[CONF_ACK_WAIT]), float)
             self.assertEqual(1.0, self.entry.data[CONF_ACK_WAIT])
@@ -905,9 +968,10 @@ def _run_real_ha_tests():
 
         async def test_managed_reconfigure_applies_waits_when_the_gateway_is_reloaded(self):
             self.reload_patch.stop()
-            registry = SimpleNamespace(async_get_or_create=lambda **_kwargs: SimpleNamespace(id="parent"))
             with (
-                patch.object(kocom_wallpad, "dr", SimpleNamespace(async_get=lambda _hass: registry)),
+                patch.object(kocom_wallpad, "async_wallpad_device", return_value=SimpleNamespace(id="parent")),
+                patch.object(kocom_wallpad, "async_assign_rows"),
+                patch.object(kocom_wallpad, "async_remove_deleted_converters"),
                 patch.object(KocomGateway, "async_get_entity_registry", new=AsyncMock()),
                 patch.object(KocomGateway, "async_start", new=AsyncMock()),
                 patch.object(KocomGateway, "async_stop", new=AsyncMock()),
