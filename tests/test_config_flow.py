@@ -322,6 +322,29 @@ def _run_real_ha_tests():
                 self.assertIn("기본값은 5초", reconfigure["data_description"][CONF_REPORT_WAIT])
                 self.assertEqual("설정을 저장했습니다.", config["abort"]["reconfigure_successful"])
 
+        def test_line_translations_cover_both_forms(self):
+            sections = []
+            for language in ("en", "ko"):
+                locale = root / "custom_components" / DOMAIN / "translations" / f"{language}.json"
+                texts = json.loads(locale.read_text(encoding="utf-8"))
+                line = texts["config_subentries"]["line"]
+                sections.append(texts["config_subentries"])
+                self.assertEqual("회선", line["entry_type"])
+                self.assertTrue(texts["config"]["abort"]["already_configured"])
+                self.assertTrue(line["abort"]["already_configured"])
+                self.assertTrue(line["abort"]["reconfigure_successful"])
+                self.assertEqual("회선 이름을 입력하세요.", line["error"]["invalid_name"])
+                self.assertEqual({*texts["config"]["error"], "invalid_name"}, set(line["error"]))
+                for step in ("user", "reconfigure"):
+                    self.assertTrue(line["initiate_flow"][step])
+                    self.assertTrue(line["step"][step]["title"])
+                    self.assertEqual("회선 이름", line["step"][step]["data"]["name"])
+                    self.assertEqual({"name", *texts["config"]["step"][step]["data"]},
+                                     set(line["step"][step]["data"]))
+                    self.assertEqual(set(texts["config"]["step"][step]["data_description"]),
+                                     set(line["step"][step]["data_description"]))
+            self.assertEqual(*sections)
+
     class NativeReconfigureTests(unittest.IsolatedAsyncioTestCase):
         async def asyncSetUp(self):
             config_dir = Path(self.enterContext(TemporaryDirectory()))
@@ -391,6 +414,84 @@ def _run_real_ha_tests():
                 ))
                 self.assertIsNone(selector.config.get("min"))
                 self.assertIsNone(selector.config.get("max"))
+
+        async def test_line_forms_and_host_conflicts(self):
+            flows = self.manager.subentries
+
+            async def submit_line(form, values):
+                return await flows.async_configure(form["flow_id"], values)
+
+            handler = (self.entry.entry_id, "line")
+            form = await flows.async_init(handler, context={"source": "user"})
+            schema = form.get("data_schema")
+            assert schema is not None
+            assert_device_selector(self, schema)
+            payload = {"name": "조명", "host": "line.invalid"}
+            defaults = schema(payload)
+            self.assertEqual({**payload, "port": 8899, connected_key: device_kinds,
+                              self.key: False, line_key: "auto", CONF_VIRTUAL_GASVALVE_CUT_ON: True},
+                             defaults)
+            for invalid, errors in (
+                ({"name": " ", "host": " ", "port": 0, connected_key: []},
+                 {"name": "invalid_name", "host": "invalid_host", "port": "invalid_port",
+                  connected_key: "no_connected_devices"}),
+                ({CONF_BOILER_TARGET_HOLD: True},
+                 {CONF_BOILER_POWER: "invalid_boiler_source", CONF_BOILER_HEATING: "invalid_boiler_source"}),
+                ({connected_key: ["virtual_gasvalve", "gasvalve"]},
+                 {connected_key: "virtual_gasvalve_with_gasvalve",
+                  CONF_VIRTUAL_GASVALVE_MASTER: "virtual_gasvalve_switch_required",
+                  CONF_VIRTUAL_GASVALVE_CUT_RELAY: "virtual_gasvalve_switch_required"}),
+                ({connected_key: ["virtual_gasvalve"], CONF_VIRTUAL_GASVALVE_MASTER: "switch.one",
+                  CONF_VIRTUAL_GASVALVE_CUT_RELAY: "switch.one"},
+                 {CONF_VIRTUAL_GASVALVE_CUT_RELAY: "virtual_gasvalve_same_switch"}),
+                ({CONF_BOILER_TARGET_HOLD: True, CONF_BOILER_POWER: "sensor.power",
+                  CONF_BOILER_HEATING: "sensor.heating", CONF_BOILER_HEATING_STATE: "off"},
+                 {CONF_BOILER_HEATING_STATE: "invalid_boiler_heating_state", CONF_BOILER_DHW: "boiler_dhw_required"}),
+                ({CONF_BOILER_TARGET_HOLD: True, CONF_BOILER_POWER: "sensor.power",
+                  CONF_BOILER_HEATING: "sensor.power"}, {CONF_BOILER_HEATING: "duplicate_boiler_source"}),
+            ):
+                result = await submit_line(form, {**payload, **invalid})
+                self.assertEqual(errors, result.get("errors"))
+                self.assertFalse(self.entry.subentries)
+            result = await submit_line(form, payload)
+            self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
+            (key,) = self.entry.subentries
+            line = self.entry.subentries[key]
+            self.assertEqual("조명", line.title)
+            self.assertEqual("line.invalid", line.unique_id)
+            self.assertEqual(device_kinds, line.data[connected_key])
+            self.assertNotIn("name", line.data)
+            for host in (self.entry.data["host"], line.data["host"]):
+                form = await flows.async_init(handler, context={"source": "user"})
+                result = await submit_line(form, {**payload, "host": host})
+                self.assertEqual("already_configured", result.get("reason"))
+            parent = await self.manager.flow.async_init(DOMAIN, context=ConfigFlowContext(source="user"))
+            result = await self.submit(parent, {"host": line.data["host"]})
+            self.assertEqual("already_configured", result.get("reason"))
+            self.assertEqual([self.entry], self.manager.async_entries(DOMAIN))
+            self.assertEqual({key: line}, self.entry.subentries)
+            form = await flows.async_init(handler, context={"source": "reconfigure", "subentry_id": key})
+            schema = form.get("data_schema")
+            assert schema is not None
+            self.assertNotIn("host", schema.schema)
+            self.assertNotIn("port", schema.schema)
+            assert_device_selector(self, schema)
+            suggestions = {str(k): k.description["suggested_value"] for k in schema.schema if k.description}
+            self.assertEqual(("조명", 1.0, 5.0), tuple(suggestions[k] for k in ("name", CONF_ACK_WAIT, CONF_REPORT_WAIT)))
+            for invalid, errors in (
+                ({"name": " ", connected_key: []}, {"name": "invalid_name", connected_key: "no_connected_devices"}),
+                ({CONF_ACK_WAIT: 0, CONF_REPORT_WAIT: 11},
+                 {CONF_ACK_WAIT: "invalid_ack_wait", CONF_REPORT_WAIT: "invalid_report_wait"}),
+                ({CONF_ACK_WAIT: 3, CONF_REPORT_WAIT: 2}, {CONF_REPORT_WAIT: "report_wait_shorter_than_ack_wait"}),
+            ):
+                result = await submit_line(form, {"name": "조명", **invalid})
+                self.assertEqual(errors, result.get("errors"))
+                self.assertIs(line, self.entry.subentries[key])
+            result = await submit_line(form, {"name": "난방", connected_key: ["thermostat"]})
+            self.assertEqual("reconfigure_successful", result.get("reason"))
+            self.assertEqual("난방", self.entry.subentries[key].title)
+            self.assertEqual(["thermostat"], self.entry.subentries[key].data[connected_key])
+            self.assert_identity()
 
         async def test_managed_setup_requires_a_selection_and_saves_ordered_ids(self):
             form = await self.manager.flow.async_init(DOMAIN, context=ConfigFlowContext(source="user"))

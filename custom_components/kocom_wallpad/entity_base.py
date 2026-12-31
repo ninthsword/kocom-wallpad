@@ -19,6 +19,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 
 from .const import DOMAIN, LOGGER, DeviceType, SubType
+from .gateway import KocomGateway
 
 ENTITY_DESCRIPTION_MAP = {
     Platform.LIGHT: LightEntityDescription,
@@ -28,6 +29,22 @@ ENTITY_DESCRIPTION_MAP = {
     Platform.SENSOR: SensorEntityDescription,
     Platform.BINARY_SENSOR: BinarySensorEntityDescription
 }
+
+
+def setup_entities(gateway: KocomGateway, platform: Platform, entity_type, async_add_entities) -> None:
+    """Publish restored and newly discovered devices under the same converter."""
+    @callback
+    def add_devices(devices):
+        if devices:
+            async_add_entities(
+                [entity_type(gateway, dev) for dev in devices],
+                config_subentry_id=gateway.subentry_id,
+            )
+
+    gateway.platform_unsubs.append(async_dispatcher_connect(
+        gateway.hass, gateway.async_signal_new_device(platform), add_devices
+    ))
+    add_devices(gateway.get_devices_from_platform(platform))
 
 
 class KocomBaseEntity(RestoreEntity):
@@ -49,12 +66,14 @@ class KocomBaseEntity(RestoreEntity):
             translation_key=self.format_key,
             translation_placeholders={"id": self.format_translation_placeholders}
         )
+        group = self.format_identifiers
+        is_line = getattr(gateway, "subentry_id", None) is not None
         self._attr_device_info = DeviceInfo(
             connections={(self.gateway.host, self._attr_unique_id)},
-            identifiers={(DOMAIN, f"{self.format_identifiers}")},
+            identifiers={(DOMAIN, f"{group}:{gateway.host}" if is_line else group)},
             manufacturer="KOCOM Co., Ltd",
             model="Smart Wallpad",
-            name=f"{self.format_identifiers}",
+            name=f"{gateway.line_name} {group}" if is_line else group,
             via_device_id=self.gateway.device_registry_id,
         )
         

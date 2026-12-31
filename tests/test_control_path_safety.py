@@ -72,7 +72,8 @@ def _install_homeassistant_shims() -> None:
 
     _set_attributes(core, Context=_Context)
     config_entries = _module("homeassistant.config_entries")
-    _set_attributes(config_entries, ConfigEntry=object)
+    _set_attributes(config_entries, ConfigEntry=object, ConfigEntryState=object,
+                    SIGNAL_CONFIG_ENTRY_CHANGED="config_entry_changed")
 
     components = _module("homeassistant.components")
     climate = _module("homeassistant.components.climate")
@@ -174,7 +175,7 @@ def _install_homeassistant_shims() -> None:
     event = _module("homeassistant.helpers.event")
     _set_attributes(event, async_track_state_change_event=lambda *_args, **_kwargs: lambda: None)
     entity_platform = _module("homeassistant.helpers.entity_platform")
-    _set_attributes(entity_platform, AddEntitiesCallback=object)
+    _set_attributes(entity_platform, AddEntitiesCallback=object, AddConfigEntryEntitiesCallback=object)
     exceptions = _module("homeassistant.exceptions")
     _set_attributes(exceptions, HomeAssistantError=type("HomeAssistantError", (Exception,), {}))
     _set_attributes(helpers, entity=entity)
@@ -2410,7 +2411,7 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             events.append("forward")
 
         entry = create_autospec(ConfigEntry, instance=True,
-            entry_id="entry-id",
+            entry_id="entry-id", subentries={},
             data={"host": "wallpad.local", "port": 8899},
             async_on_unload=lambda callback: events.append(("unload", callback)),
         )
@@ -2467,7 +2468,7 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             events.append("forward")
 
         entry = create_autospec(ConfigEntry, instance=True,
-            entry_id="entry-id",
+            entry_id="entry-id", subentries={},
             data={"host": "wallpad.local", "port": 8899},
             async_on_unload=lambda callback: events.append(("unload", callback)),
         )

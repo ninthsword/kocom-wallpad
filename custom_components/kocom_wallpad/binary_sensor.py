@@ -13,10 +13,11 @@ from homeassistant.const import EntityCategory, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from . import gateways
 from .const import DOMAIN, VIRTUAL_GASVALVE
-from .entity_base import KocomBaseEntity
+from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
 from .virtual_gasvalve import VirtualGasValve
@@ -25,34 +26,18 @@ from .virtual_gasvalve import VirtualGasValve
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up Kocom binary sensor platform."""
-    gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+    for gateway in gateways(hass, entry):
+        setup_entities(gateway, Platform.BINARY_SENSOR, KocomBinarySensor, async_add_entities)
+        async_add_entities([KocomConnectivity(gateway)], config_subentry_id=gateway.subentry_id)
+        if gateway.virtual_gasvalve is not None:
+            async_add_entities(
+                [KocomVirtualGasValve(gateway, gateway.virtual_gasvalve)],
+                config_subentry_id=gateway.subentry_id,
+            )
 
-    @callback
-    def async_add_binary_sensor(devices=None):
-        """Add binary sensor entities."""
-        if devices is None:
-            devices = gateway.get_devices_from_platform(Platform.BINARY_SENSOR)
-
-        entities: list[KocomBinarySensor] = []
-        for dev in devices:
-            entity = KocomBinarySensor(gateway, dev)
-            entities.append(entity)
-        if entities:
-            async_add_entities(entities)
-
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, gateway.async_signal_new_device(Platform.BINARY_SENSOR), async_add_binary_sensor
-        )
-    )
-    async_add_binary_sensor()
-    async_add_entities([KocomConnectivity(gateway)])
-    if gateway.virtual_gasvalve is not None:
-        async_add_entities([KocomVirtualGasValve(gateway, gateway.virtual_gasvalve)])
-    
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.
 class KocomBinarySensor(KocomBaseEntity, BinarySensorEntity):  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -95,7 +80,7 @@ class KocomVirtualGasValve(BinarySensorEntity):
             identifiers={(DOMAIN, identity)},
             manufacturer="KOCOM",
             model="가스밸브 가상 단말기",
-            name="가스밸브 가상 단말기",
+            name=f"{gateway.line_name} 가스밸브 가상 단말기" if gateway.line_name else "가스밸브 가상 단말기",
             via_device_id=gateway.device_registry_id,
         )
         self._refresh()
