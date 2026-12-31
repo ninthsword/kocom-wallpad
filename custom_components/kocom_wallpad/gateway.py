@@ -39,6 +39,7 @@ from .boiler import (
 from .const import (
     BOOTSTRAP_REQUERY_INTERVAL,
     CMD_CONFIRM_TIMEOUT,
+    CONF_CONVERTER_ID,
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
     DEVICE_KIND_BY_TYPE,
     DOMAIN,
@@ -53,6 +54,8 @@ from .const import (
     DeviceType,
     SubType,
     connected_devices,
+    converter_name,
+    converters,
     elevator_line,
     thermostat_waits,
 )
@@ -62,6 +65,7 @@ from .controller import (
     ThermostatFrameKind,
     ThermostatSettings,
 )
+from .functions import async_store_converter, device_row, is_provided
 from .models import DeviceKey, DeviceState
 from .transport import AsyncConnection
 from .virtual_gasvalve import VirtualGasValve, virtual_gasvalve_settings
@@ -295,14 +299,18 @@ class KocomGateway:
         entry: ConfigEntry,
         host: str,
         port: int | None,
-        subentry_id: str | None = None,
-        line_name: str | None = None,
+        index: int = 0,
+        converter_id: str | None = None,
     ) -> None:
         """Initialize the gateway."""
         self.hass = hass
         self.entry = entry
-        self.subentry_id = subentry_id
-        self.line_name = line_name
+        self.index = index
+        self.converter_id = converter_id
+        self.peers: tuple[KocomGateway, ...] = (self,)
+        # Shared by the entry's converters: the one that carries each known device, by the device's unique id.
+        # None stands for a device with a row that nothing carries at present.
+        self.carriers: dict[str, KocomGateway | None] = {}
         self.platform_unsubs: list[Callable[[], None]] = []
         self._opening: asyncio.Task[bool] | None = None
         self.device_registry_id: str | None = None
@@ -359,15 +367,21 @@ class KocomGateway:
 
     @property
     def settings(self) -> Mapping[str, Any]:
-        if self.subentry_id is None:
-            return getattr(self.entry, "data", {})
-        line = self.entry.subentries.get(self.subentry_id)
-        return line.data if line is not None else {}
+        data: Mapping[str, Any] = getattr(self.entry, "data", {})
+        if self.converter_id is None:
+            return data
+        # By id: a deletion shifts the others before this converter's reload.
+        return next((item for item in converters(data) if item[CONF_CONVERTER_ID] == self.converter_id), {})
+
+    @property
+    def name(self) -> str:
+        """Return the name shown for this converter."""
+        return converter_name(self.settings, self.index)
 
     async def async_start(self) -> None:
         self._stopping = False
         LOGGER.info("게이트웨이를 시작합니다: %s:%s", self.host, self.port or "")
-        if self.subentry_id is None:
+        if self.index == 0:
             self._opening = asyncio.create_task(self.conn.open())
             try:
                 await self._opening
@@ -1142,9 +1156,9 @@ class KocomGateway:
 
     def queue_thermostat_restore(self, key: DeviceKey, target: float, restore: int) -> None:
         """Queue one restore set_temperature without awaiting its result."""
-        # With heating deselected, skip restore queueing as well as bootstrap
-        # scheduling and the refresh sweep. Decoding still tracks bus activity.
-        if not self._is_device_selected(key.device_type):
+        # Only the carrier restores. With heating deselected, bootstrap scheduling and
+        # the refresh sweep are skipped as well. Decoding still tracks bus activity.
+        if not self.carries(key):
             return
         item = _CmdItem(
             key=key,
@@ -1166,9 +1180,14 @@ class KocomGateway:
                 item.future.set_result(False)
             raise
 
-    def on_device_state(self, dev: DeviceState) -> None:
+    def on_device_state(self, dev: DeviceState, *, is_report: bool = True) -> None:
+        """Take over a decoded state; one the integration made itself is no report and claims nothing."""
         if not self._is_device_selected(dev.key.device_type):
             LOGGER.debug("선택하지 않은 기기 유형의 상태를 무시합니다: %s", dev.key.device_type.name)
+            return
+        is_known = self.is_known(dev.key)
+        if self._restore_mode and is_known and not self.carries(dev.key):
+            # A stored packet can also hold devices that another converter carries.
             return
         is_live = not self._restore_mode and self.conn._is_connected()
         is_primary_report = is_live and self._is_primary_thermostat(dev)
@@ -1183,10 +1202,16 @@ class KocomGateway:
         allow_insert = True
         if dev.key.device_type in (DeviceType.LIGHT, DeviceType.OUTLET):
             allow_insert = bool(getattr(dev, "_is_register", True))
-            if getattr(self, "_force_register_uid", None) == dev.key.unique_id:
+            if getattr(self, "_force_register_uid", None) == dev.key.unique_id or is_known:
                 allow_insert = True
 
         is_new, changed = self.registry.upsert(dev, allow_insert=allow_insert)
+        is_claimed = (
+            is_report and not self.carries(dev.key) and self.registry.get(dev.key) is not None
+            and (not is_known or (is_live and self.may_carry(dev.key)))
+        )
+        if is_claimed:
+            self._claim(dev)
         if is_primary_report:
             if self._boiler_sources is not None:
                 self._check_boiler_rooms(self._pending_boiler_observations())
@@ -1201,8 +1226,9 @@ class KocomGateway:
                 elif settings != hold.previous:
                     adopted = settings == (*hold.previous[:2], hold.commanded_target)
                     self._clear_target_hold(room, "adopted" if adopted else "superseded")
-        if is_new:
-            LOGGER.info("새 기기를 발견하여 등록합니다: %s", dev.key)
+        if is_new or is_claimed:
+            if is_new:
+                LOGGER.info("새 기기를 발견하여 등록합니다: %s", dev.key)
             async_dispatcher_send(
                 self.hass,
                 self.async_signal_new_device(dev.platform),
@@ -1290,7 +1316,7 @@ class KocomGateway:
         ):
             dev = DeviceState(DeviceKey(DeviceType.ELEVATOR, room, 0, subtype), platform, {}, state)
             dev._packet = raw
-            self.on_device_state(dev)
+            self.on_device_state(dev, is_report=False)
 
     def _sync_connection_availability(self) -> None:
         """Refresh existing entities only when connection availability changes."""
@@ -1525,19 +1551,24 @@ class KocomGateway:
         self._bootstrap_query_tasks.clear()
         self._task_bootstrap_queries = None
 
+    @property
+    def _signal_scope(self) -> str:
+        """Scope signals by the lasting id: an address may serve another entry later."""
+        return self.converter_id or self.host
+
     @callback
     def async_signal_new_device(self, platform: Platform) -> str:
-        return f"{DOMAIN}_new_{platform.value}_{self.host}"
+        return f"{DOMAIN}_new_{platform.value}_{self._signal_scope}"
 
     @callback
     def async_signal_device_updated(self, unique_id: str) -> str:
-        return f"{DOMAIN}_updated_{self.host}_{unique_id}"
+        return f"{DOMAIN}_updated_{self._signal_scope}_{unique_id}"
 
     def async_signal_target_updated(self, unique_id: str) -> str:
-        return f"{DOMAIN}_target_updated_{self.host}_{unique_id}"
+        return f"{DOMAIN}_target_updated_{self._signal_scope}_{unique_id}"
 
     def async_signal_connection_updated(self) -> str:
-        return f"{DOMAIN}_connection_{self.host}"
+        return f"{DOMAIN}_connection_{self._signal_scope}"
 
     def get_devices_from_platform(self, platform: Platform) -> list[DeviceState]:
         return self.registry.all_by_platform(platform)
@@ -1573,7 +1604,7 @@ class KocomGateway:
             entities = er.async_entries_for_config_entry(entity_registry, self.entry.entry_id)
             self._bootstrap_registry_keys.clear()
             for entity in entities:
-                if getattr(entity, "config_subentry_id", None) != self.subentry_id:
+                if not self._restores(entity):
                     continue
                 key = self._bootstrap_key_from_entity_entry(entity)
                 if key is not None:
@@ -1582,15 +1613,52 @@ class KocomGateway:
         finally:
             self._restore_mode = False
 
-        if self.elevator_line != "auto" and self._is_device_selected(DeviceType.ELEVATOR):
+        if any(peer.has_fixed_elevator for peer in self.peers):
             for subtype, platform in (
                 (SubType.NONE, Platform.SWITCH),
                 (SubType.DIRECTION, Platform.SENSOR),
                 (SubType.FLOOR, Platform.SENSOR),
             ):
-                key = DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype)
-                if self.registry.get(key) is None:
-                    self.registry.upsert(DeviceState(key, platform, {}, None))
+                dev = DeviceState(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype), platform, {}, None)
+                if self.has_fixed_elevator and self.carriers.get(dev.key.unique_id) is None:
+                    self._claim(dev)
+                if self.carries(dev.key) and self.registry.get(dev.key) is None:
+                    self.registry.upsert(dev)
+
+    @property
+    def has_fixed_elevator(self) -> bool:
+        """Return whether the elevator can be called through this converter before it reports."""
+        return self.elevator_line != "auto" and self._is_device_selected(DeviceType.ELEVATOR)
+
+    def _restores(self, row: er.RegistryEntry) -> bool:
+        """Return whether the row is the entity of a device that this converter carries."""
+        return self.converter_id is None or (
+            is_provided(row, self.entry) and self.carriers.get(row.unique_id.partition(":")[0]) is self
+        )
+
+    def is_known(self, key: DeviceKey) -> bool:
+        """Return whether the entry already has this device, carried or not."""
+        return key.unique_id in self.carriers
+
+    def carries(self, key: DeviceKey) -> bool:
+        """Return whether this converter carries the device and so may write to it by itself."""
+        return self.carriers.get(key.unique_id) is self
+
+    def may_carry(self, key: DeviceKey) -> bool:
+        """Return whether this converter carries the device or a live report from it would make it the carrier."""
+        carrier = self.carriers.get(key.unique_id)
+        return carrier is self or (
+            self._is_device_selected(key.device_type) and self.conn._is_connected()
+            and (carrier is None or not carrier.is_device_state_confirmed(key))
+        )
+
+    def _claim(self, dev: DeviceState) -> None:
+        """Become the carrier of a device, also in its entity row for the next start."""
+        self.carriers[dev.key.unique_id] = self
+        if self.converter_id is not None:
+            row = device_row(self.hass, self.entry, dev.platform, dev.key.unique_id)
+            if row is not None:
+                async_store_converter(self.hass, row, self.converter_id)
 
     @staticmethod
     def _bootstrap_key_from_entity_entry(entity: object) -> DeviceKey | None:
@@ -1700,6 +1768,7 @@ class KocomGateway:
             and not self._stopping
             and self.conn._is_connected()
             and item.connection_generation == self._connection_generation
+            and self.carries(item.key)
             and (
                 item.query_intent == "after_command"
                 or (item.query_intent == "refresh" and self._is_stale_thermostat(item.key))
@@ -1714,6 +1783,7 @@ class KocomGateway:
             and self.conn._is_connected()
             and item.connection_generation == self._connection_generation
             and self.is_device_state_confirmed(item.key)
+            and self.carries(item.key)
             and self.controller.is_restore_pending(item.key.room_index, item.restore)
         )
 
@@ -2036,6 +2106,7 @@ class KocomGateway:
                 and item.key.room_index != 255
                 and item.action in ("turn_on", "turn_off")
                 and self.settings.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT) is True
+                and self.carries(item.key)
                 and not item.future.done()
                 and not self._stopping
                 and self.conn._is_connected()

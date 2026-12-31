@@ -968,6 +968,7 @@ class KocomController:
                     and key.sub_type in (SubType.PM10, SubType.PM25)
                     and (
                         self.gateway.registry.get(key) is not None
+                        or getattr(self.gateway, "is_known", lambda _key: False)(key)
                         or (
                             getattr(self.gateway, "_restore_mode", False)
                             and getattr(self.gateway, "_force_register_uid", None) == key.unique_id

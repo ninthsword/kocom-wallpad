@@ -173,7 +173,7 @@ async def test_non_live_thermostat_reports_do_not_refresh_confirmed_receipt(
 async def test_registry_loop_restores_packets_without_confirming_live_state(
     hass: HomeAssistant, accessor_mode: str
 ) -> None:
-    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899})
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, "wallpad_id": "wallpad.invalid"})
     entry.add_to_hass(hass)
     registry = er.async_get(hass)
     keys = [DeviceKey(DeviceType.THERMOSTAT, room, 0, SubType.NONE) for room in (1, 2, 3, 4)]
@@ -240,7 +240,7 @@ async def test_registry_loop_restores_packets_without_confirming_live_state(
 
 @pytest.mark.asyncio
 async def test_legacy_cutoff_restore_preserves_registry_and_ordinary_light_identity(hass):
-    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899})
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, "wallpad_id": "wallpad.invalid"})
     entry.add_to_hass(hass)
     registry = er.async_get(hass)
     legacy = registry.async_get_or_create("light", DOMAIN, "1-0_0-0:wallpad.invalid", config_entry=entry)

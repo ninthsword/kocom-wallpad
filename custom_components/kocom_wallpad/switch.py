@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import gateways
+from . import running_converters
 from .const import DeviceType
 from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
@@ -24,8 +24,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Kocom switch platform."""
-    for gateway in gateways(hass, entry):
-        setup_entities(gateway, Platform.SWITCH, KocomSwitch, async_add_entities)
+    setup_entities(running_converters(hass, entry), Platform.SWITCH, KocomSwitch, async_add_entities)
 
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.

@@ -19,14 +19,21 @@ from wallpad import RESEND
 
 USER, PASSWORD = "verifier", "synthetic-pass-123"
 HOST = "127.0.0.1"
-PARENT = "Kocom Wallpad"
-THERMOSTAT = "KOCOM THERMOSTAT"
-DEVICES = (PARENT, THERMOSTAT, "KOCOM AIRCONDITIONER", "KOCOM", "KOCOM AIRQUALITY", "KOCOM LIGHT")
-THERMOSTAT_ENTITIES = ("난방 0-0", "난방 1-0", "보일러 오류코드 0-0", "보일러 오류코드 1-0")
+# A second converter reaches the same synthetic wallpad under another loopback name.
+SECOND_HOST = "localhost"
+SECOND_NAME = "둘째 변환기"
+PARENT = "코콤 월패드"
+THERMOSTAT = "난방"
+DEVICES = (PARENT, "일괄소등", THERMOSTAT, "에어컨", "환기", "엘리베이터", "움직임 감지기", "공기질")
+THERMOSTAT_ENTITIES = ("0-0", "1-0", "보일러 오류코드 0-0", "보일러 오류코드 1-0")
 # The captured thermostat reports carry a current temperature of 20 degrees (wallpad.py).
 CURRENT_TEMPERATURE = re.compile(r"현재 온도:\s*20\s*°C")
 ENTITY_COUNT = 20  # 19 decoded from the synthetic frames and the connectivity sensor
-LISTED_ENTITIES = ("엘리베이터 0-0", "움직임 감지기(현관) 0-0", "환기 0-0", "환기 CO2 0-0", "에어컨 2-0", "일괄소등 255-0")
+LISTED_ENTITIES = ("호출 0-0", "방향 0-0", "현관 0-0", "CO2 0-0", "2-0", "255-0")
+CONVERTER_LIST = "설정할 변환기를 고르거나 변환기를 추가하세요."
+ADD_CONVERTER = "변환기 추가"
+REMOVE_CONVERTER = "이 변환기 삭제"
+CONVERTER_FORM = "변환기의 이름과 주소, 연결된 장치, 통신 및 난방 표시 설정을 변경하세요."
 CONNECTED_DEVICES = "연결된 장치"
 VIRTUAL_GASVALVE = "가스밸브 가상 단말기"
 DEVICE_LABELS = (
@@ -52,7 +59,7 @@ PREVIEW_HEATING = ("검증 보일러 난방", "binary_sensor.kocom_preview_boile
 ACK_WAIT_ERROR = "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요."
 PORT_ERROR = "TCP 포트는 1부터 65535 사이의 값으로 입력하세요."
 SEARCH = "공기질"
-UNRELATED_ROW = "난방 1-0"  # visible in the entity list until the search filters it out
+UNRELATED_ROW = "보일러 오류코드 1-0"  # visible in the entity list until the search filters it out
 WAIT_MS = 30_000
 DESKTOP: ViewportSize = {"width": 1440, "height": 900}
 PHONE: ViewportSize = {"width": 390, "height": 844}
@@ -259,16 +266,19 @@ def show_connected_device_choices(field: Locator) -> None:
 
 
 def fixture_entity_ids(page: Page, *keys: str) -> list[str]:
-    return page.evaluate("""async uniqueIds => {
+    return page.evaluate("""async keys => {
         const hass = document.querySelector('home-assistant').hass;
         const entries = await hass.callWS({type: 'config/entity_registry/list'});
-        return uniqueIds.map(uniqueId => {
+        return keys.map(key => {
+            // A lasting id that is no address follows the device in each unique id.
             const matches = entries.filter(entry => entry.platform === 'kocom_wallpad'
-                && entry.unique_id === uniqueId);
-            if (matches.length !== 1) throw new Error(`Expected one synthetic registry row for ${uniqueId}`);
+                && entry.unique_id.startsWith(`${key}:`));
+            if (matches.length !== 1) throw new Error(`Expected one synthetic registry row for ${key}`);
+            const id = matches[0].unique_id.slice(key.length + 1);
+            if (!/^[0-9a-f]{32}$/.test(id)) throw new Error(`${key} has no lasting id`);
             return matches[0].entity_id;
         });
-    }""", [f"{key}:{HOST}" for key in keys])
+    }""", list(keys))
 
 
 def select_boiler_source(
@@ -298,21 +308,15 @@ def assert_boiler_sources(flow: Locator) -> None:
         expect(picker).to_contain_text(name)
 
 
-def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
+def reconfigure_settings(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
     """Validate, save and cancel changes to the native settings at both sizes."""
     page.goto(base + "/config/integrations/integration/kocom_wallpad")
     see_text(page, f"{len(DEVICES)}개 기기", "reconfigure integration")
-    cutoff = page.evaluate("""async uniqueId => {
-        const hass = document.querySelector('home-assistant').hass;
-        const entries = await hass.callWS({type: 'config/entity_registry/list'});
-        const matches = entries.filter(entry => entry.platform === 'kocom_wallpad'
-            && entry.unique_id === uniqueId && entry.entity_id.startsWith('binary_sensor.'));
-        if (matches.length !== 1) throw new Error('Synthetic cutoff registry identity is not unique');
-        const entityId = matches[0].entity_id;
-        const state = hass.states[entityId];
+    (cutoff_entity_id,) = fixture_entity_ids(page, "2-255_0-0")
+    cutoff = page.evaluate("""entityId => {
+        const state = document.querySelector('home-assistant').hass.states[entityId];
         return {entity_id: entityId, state: state?.state, friendly_name: state?.attributes.friendly_name};
-    }""", f"2-255_0-0:{HOST}")
-    cutoff_entity_id = cutoff["entity_id"]
+    }""", cutoff_entity_id)
     print("Settings availability target: " + json.dumps(cutoff, ensure_ascii=False))
     page.wait_for_function("""ids => {
         const states = document.querySelector('home-assistant').hass.states;
@@ -324,9 +328,7 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
     ack = flow.get_by_role("spinbutton", name=ACK_WAIT)
     report = flow.get_by_role("spinbutton", name=REPORT_WAIT)
 
-    def open_settings(
-        ack_value: str = "1", report_value: str = "5", *, ventilation: bool = True,
-    ) -> tuple[Locator, Locator]:
+    def open_list() -> tuple[Locator, Locator]:
         trigger = page.locator("ha-config-entry-row").get_by_role("button", name="메뉴", exact=True).first
         see(trigger, "메뉴", "reconfigure")
         trigger.focus()
@@ -349,6 +351,17 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         else:
             raise StepError("reconfigure menu: keyboard could not reach 재구성")
         page.keyboard.press("Enter")
+        see(flow.get_by_text(CONVERTER_LIST, exact=True), CONVERTER_LIST, "converter list")
+        expect(flow.get_by_role("radio", name=f"변환기 1 ({HOST})", exact=True)).to_be_checked()
+        expect(flow.get_by_role("radio", name=ADD_CONVERTER, exact=True)).not_to_be_checked()
+        return page.get_by_role("dialog").filter(visible=True).last, trigger
+
+    def open_settings(
+        ack_value: str = "1", report_value: str = "5", *, ventilation: bool = True,
+    ) -> tuple[Locator, Locator]:
+        listed, trigger = open_list()
+        contained_focus(listed, "converter list")
+        submit(listed)
         see(checkbox, CUTOFF_OPTION, "reconfigure")
         field = connected_device_field(flow, ventilation=ventilation)
         if not field.evaluate(
@@ -357,9 +370,16 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         ):
             raise StepError("reconfigure: connected devices should be the first field")
         dialog = page.get_by_role("dialog").filter(visible=True).last
+        # Home Assistant replaces the pressed button when the next step opens; the next key enters the form.
+        page.keyboard.press("Tab")
         contained_focus(dialog, "entry")
         expect(flow.locator("ha-entity-picker")).to_have_count(5)
-        expect(flow.get_by_role("spinbutton")).to_have_count(2)
+        expect(flow.get_by_role("spinbutton")).to_have_count(3)
+        kept(flow.get_by_role("textbox", name="변환기 이름"), "변환기 1", "변환기 이름", "reconfigure")
+        kept(flow.get_by_role("textbox", name="호스트"), HOST, "호스트", "reconfigure")
+        kept(flow.get_by_role("spinbutton", name="포트"), str(wallpad_port), "포트", "reconfigure")
+        # The only converter cannot be deleted.
+        expect(flow.get_by_role("checkbox", name=REMOVE_CONVERTER)).to_have_count(0)
         kept(ack, ack_value, ACK_WAIT, "reconfigure")
         kept(report, report_value, REPORT_WAIT, "reconfigure")
         # Native modal navigation may reach an outside-document boundary;
@@ -391,6 +411,15 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         keyboard_reach(page, button)
         contained_focus(dialog, "submit Enter activation")
         button.press("Enter")
+
+    def close(dialog: Locator, trigger: Locator) -> None:
+        """Leave the converter form; Core protects it from Escape once the list was answered."""
+        button = flow.get_by_role("button", name="닫기", exact=True)
+        keyboard_reach(page, button)
+        contained_focus(dialog, "native Close Enter activation")
+        button.press("Enter")
+        expect(dialog).not_to_be_visible()
+        expect(trigger).to_be_focused()
 
     def save(dialog: Locator) -> None:
         submit(dialog)
@@ -484,17 +513,15 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         # Core protects dirty forms from accidental Escape dismissal.
         expect(dialog).to_be_visible()
         expect(checkbox).not_to_be_checked()
-        close = page.locator("dialog-data-entry-flow").get_by_role("button", name="닫기", exact=True)
-        keyboard_reach(page, close)
-        contained_focus(dialog, "native Close Enter activation")
-        close.press("Enter")
-        expect(dialog).not_to_be_visible()
+        close(dialog, trigger)
+        # The unchanged first step still closes on Escape.
+        listed, trigger = open_list()
+        page.keyboard.press("Escape")
+        expect(listed).not_to_be_visible()
         expect(trigger).to_be_focused()
         dialog, trigger = open_settings("1.5", "6.5")
         expect(checkbox).to_be_checked()  # Closing discarded the unsaved local change.
-        page.keyboard.press("Escape")
-        expect(dialog).not_to_be_visible()
-        expect(trigger).to_be_focused()
+        close(dialog, trigger)
         dialog, _trigger = open_settings("1.5", "6.5")
         expect(checkbox).to_be_checked()
         expect(checkbox).to_be_focused()
@@ -511,9 +538,7 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         expect(checkbox).not_to_be_checked()
         expect(hold).not_to_be_checked()
         shots.take(page, f"18-reconfigure-off-{width}")
-        page.keyboard.press("Escape")
-        expect(dialog).not_to_be_visible()
-        expect(trigger).to_be_focused()
+        close(dialog, trigger)
     page.set_viewport_size(DESKTOP)
 
     dialog, _trigger = open_settings()
@@ -578,6 +603,54 @@ def reconfigure_settings(page: Page, base: str, shots: Shots) -> None:
         "id => document.querySelector('home-assistant').hass.states[id]?.state === 'on'",
         arg=fan_id, timeout=WAIT_MS,
     )
+
+    # A second converter: the list names both, its form offers the deletion, the devices stay the same.
+    dialog, _trigger = open_list()
+    choice = flow.get_by_role("radio", name=ADD_CONVERTER, exact=True)
+    choice.click()
+    expect(choice).to_be_checked()
+    submit(dialog)
+    name_box = flow.get_by_role("textbox", name="변환기 이름")
+    see(name_box, "변환기 이름", "converter add")
+    name_box.fill(SECOND_NAME)
+    flow.get_by_role("textbox", name="호스트").fill(SECOND_HOST)
+    flow.get_by_role("spinbutton", name="포트").fill(str(wallpad_port))
+    shots.take(page, "20-converter-add-1440")
+    save(dialog)
+    dialog, _trigger = open_list()
+    choice = flow.get_by_role("radio", name=f"{SECOND_NAME} ({SECOND_HOST})", exact=True)
+    for viewport in (DESKTOP, PHONE):
+        page.set_viewport_size(viewport)
+        expect(choice).to_be_visible()
+        shots.take(page, f"21-converter-list-{viewport['width']}")
+    choice.click()
+    expect(choice).to_be_checked()
+    submit(dialog)
+    remove = flow.get_by_role("checkbox", name=REMOVE_CONVERTER)
+    see(remove, REMOVE_CONVERTER, "converter form")
+    expect(remove).not_to_be_checked()
+    kept(flow.get_by_role("textbox", name="변환기 이름"), SECOND_NAME, "변환기 이름", "converter form")
+    for viewport in (PHONE, DESKTOP):
+        page.set_viewport_size(viewport)
+        flow.get_by_text(CONVERTER_FORM, exact=True).scroll_into_view_if_needed()
+        shots.take(page, f"22-converter-form-{viewport['width']}")
+        remove.scroll_into_view_if_needed()
+        expect(remove).to_be_in_viewport()
+        shots.take(page, f"22-converter-form-delete-{viewport['width']}")
+    flow.get_by_role("button", name="닫기", exact=True).click()
+    expect(dialog).not_to_be_visible()
+    page.goto(base + "/config/integrations/integration/kocom_wallpad")
+    see_text(page, f"{len(DEVICES)}개 기기", "integration page with two converters")
+    see_text(page, f"{ENTITY_COUNT + 1}개 엔티티", "integration page with two converters")
+    shots.take(page, "23-integration-two-converters")
+    # The integration's name repeats the device's in every row of the lists, so its page opens by id.
+    device_id = page.evaluate("""name => Object.values(
+        document.querySelector('home-assistant').hass.devices).find(device => device.name === name).id
+    """, PARENT)
+    page.goto(f"{base}/config/devices/device/{device_id}")
+    for name in ("변환기 1", SECOND_NAME):
+        see_text(page, f"{name} 연결 상태", "wallpad device page", exact=True)
+    shots.take(page, "24-wallpad-device")
 
 
 def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
@@ -701,14 +774,15 @@ def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
     search = page.get_by_placeholder(re.compile("엔티티 검색"))
     see(search, "엔티티 검색", "entity list")
     search.fill(SEARCH)
-    see_text(page, f"{SEARCH} CO2 1-0", "entity search", exact=True)
+    see_text(page, "CO2 1-0", "entity search", exact=True)
     unseen(page.get_by_text(UNRELATED_ROW, exact=True), UNRELATED_ROW, "entity search")
     shots.take(page, "12-entity-search")
 
 
     page.goto(base + "/config/devices/dashboard")
-    page.get_by_text("KOCOM", exact=True).filter(visible=True).first.click()
-    page.get_by_text("환기 0-0", exact=True).filter(visible=True).first.click()
+    page.get_by_text("환기", exact=True).filter(visible=True).first.click()
+    page.wait_for_url(re.compile(r"/config/devices/device/"), timeout=WAIT_MS)
+    page.get_by_text("0-0", exact=True).filter(visible=True).first.click()
     fan = page.locator("ha-more-info-dialog")
     fan_dialog = page.get_by_role("dialog").filter(visible=True).last
     see(fan_dialog, "환기", "fan more-info")
@@ -728,8 +802,9 @@ def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
 
     page.set_viewport_size(DESKTOP)
     page.goto(base + "/config/devices/dashboard")
-    page.get_by_text("KOCOM LIGHT", exact=True).filter(visible=True).first.click()
-    page.get_by_text("일괄소등 255-0", exact=True).filter(visible=True).first.click()
+    page.get_by_text("일괄소등", exact=True).filter(visible=True).first.click()
+    page.wait_for_url(re.compile(r"/config/devices/device/"), timeout=WAIT_MS)
+    page.get_by_text("255-0", exact=True).filter(visible=True).first.click()
     cutoff = page.locator("ha-more-info-dialog")
     cutoff_dialog = page.get_by_role("dialog").filter(visible=True).last
     see(cutoff_dialog, "일괄소등", "cutoff more-info")
@@ -742,7 +817,7 @@ def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
         shots.take(page, name)
     page.keyboard.press("Escape")
     expect(cutoff_dialog).not_to_be_visible()
-    reconfigure_settings(page, base, shots)
+    reconfigure_settings(page, base, shots, wallpad_port)
 
 
 def run(base: str, out: Path, wallpad_port: int) -> None:

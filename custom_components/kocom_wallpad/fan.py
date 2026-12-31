@@ -14,7 +14,7 @@ from homeassistant.util.percentage import (
     percentage_to_ordered_list_item,
 )
 
-from . import gateways
+from . import running_converters
 from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
@@ -26,8 +26,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Kocom fan platform."""
-    for gateway in gateways(hass, entry):
-        setup_entities(gateway, Platform.FAN, KocomFan, async_add_entities)
+    setup_entities(running_converters(hass, entry), Platform.FAN, KocomFan, async_add_entities)
 
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.

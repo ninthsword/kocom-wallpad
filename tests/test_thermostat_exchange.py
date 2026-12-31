@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import create_autospec, patch
 
-from test_control_path_safety import _FakeConnection
+from test_control_path_safety import _FakeConnection, carry_rooms
 from test_thermostat_bus import _LIGHT, _frame, _room
 
 # isort: split
@@ -38,6 +38,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
             create_autospec(ConfigEntry, instance=True, data=data),
             "test", 1,
         )
+        carry_rooms(self.gateway)
         connection = self.gateway.conn
         assert isinstance(connection, _FakeConnection)
         self.connection = connection
