@@ -1153,6 +1153,41 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
             self._records(logging.WARNING, "월패드 확인 없음"),
         )
 
+    async def test_slow_state_listener_does_not_make_a_timely_answer_late(self) -> None:
+        self._report(1, ack=True)
+        chunks = [
+            _frame(1, 31) + _frame(1, 31, code=0xDC, from_wallpad=True) + _frame(2, 28),
+            _frame(2, 28, code=0xDC, from_wallpad=True),
+            _frame(1, 28),
+        ]
+
+        async def recv(size: int, wait: float) -> bytes:
+            # Due timers run before the reader gets the next chunk.
+            for _ in range(3):
+                await asyncio.sleep(0)
+            return chunks.pop(0) if chunks else b""
+
+        def slow_listener(*_: object) -> None:
+            if len(chunks) == 2 and self.gateway.registry.get(_room(2)) is None:
+                self.now += 1.9
+
+        with (
+            patch.object(self.connection, "recv", recv),
+            patch.object(gateway, "async_dispatcher_send", side_effect=slow_listener),
+        ):
+            reader = asyncio.create_task(self.gateway._read_loop())
+            await self._advance()
+            await self._advance()
+            answered = len(chunks), self.stats.missing_acks
+            await self._advance(0.61)
+            reader.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await reader
+        self.assertGreater(self.now, 101.9)
+        self.assertEqual((0, 0), answered)
+        # Only the last report, which nobody answered, is missing its acknowledgement.
+        self.assertEqual(1, self.stats.missing_acks)
+
     async def test_superseded_or_unchanged_reports_do_not_arm_revert_watches(self) -> None:
         for room in range(1, 5):
             self._report(room, ack=True)

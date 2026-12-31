@@ -323,6 +323,7 @@ class KocomGateway:
         self._bootstrap_query_tasks: set[asyncio.Task] = set()
         self._pendings: list[_PendingWaiter] = []
         self._last_rx_monotonic: float = 0.0
+        self._chunk_received_at: float | None = None
         self._last_tx_monotonic: float = 0.0
         self._elevator_call_polls: dict[int, tuple[asyncio.TimerHandle, bytes]] = {}
         self._restore_mode: bool = False
@@ -464,9 +465,11 @@ class KocomGateway:
 
         if kind == "wallpad_ack" or (kind == "report" and stats.ack_seen):
             self._last_thermostat_activity = now
-            # A frame may be processed before a due timer gets its turn.
+            # A frame may be processed before a due timer gets its turn. State listeners run
+            # inside earlier frames of a chunk and can take long, so its arrival decides.
+            arrived = now if self._chunk_received_at is None else self._chunk_received_at
             for key, timer in tuple(self._pending_reports.items()):
-                if timer.when() <= now:
+                if timer.when() <= arrived:
                     self._expire_report(key)
             key = (room, frame.payload)
             previous = self._pending_reports.pop(key, None)
@@ -1022,7 +1025,11 @@ class KocomGateway:
                 chunk = await self.conn.recv(512, RECV_POLL_SEC)
                 if chunk:
                     self._last_rx_monotonic = asyncio.get_running_loop().time()
-                    self.controller.feed(chunk)
+                    self._chunk_received_at = self._last_rx_monotonic
+                    try:
+                        self.controller.feed(chunk)
+                    finally:
+                        self._chunk_received_at = None
                 elif not self.conn._is_connected():
                     self._sync_connection_availability()
         except asyncio.CancelledError:
