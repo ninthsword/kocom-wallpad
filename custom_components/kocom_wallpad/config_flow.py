@@ -2,25 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, cast
 
 import voluptuous as vol
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
+    ConfigSubentry,
     ConfigSubentryFlow,
     SubentryFlowResult,
 )
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.selector import (
     EntitySelector,
     EntitySelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
@@ -122,6 +129,95 @@ def _configured(hass: HomeAssistant, host: str) -> bool:
         or any(line.data.get(CONF_HOST) == host for line in entry.subentries.values())
         for entry in hass.config_entries.async_entries(DOMAIN)
     )
+
+
+def _line_devices(
+    registry: dr.DeviceRegistry, source: ConfigEntry
+) -> list[tuple[dr.DeviceEntry, set[tuple[str, str]]]]:
+    """Pair each device of a separate entry with its identifiers below a line, parent first."""
+    host: str = source.data[CONF_HOST]
+    parent = (DOMAIN, host)
+    return sorted((
+        (device, {
+            (domain, value if (domain, value) == parent or value.endswith(f":{host}") else f"{value}:{host}")
+            for domain, value in device.identifiers
+        })
+        for device in dr.async_entries_for_config_entry(registry, source.entry_id)
+    ), key=lambda item: parent not in item[1])
+
+
+def _move_refusal(hass: HomeAssistant, source: ConfigEntry, entry: ConfigEntry) -> str | None:
+    """Return the abort reason when the source cannot become a line of the entry now."""
+    if (
+        entry.state is not ConfigEntryState.LOADED
+        or hass.config_entries.async_get_entry(source.entry_id) is not source
+        or source.disabled_by is not None
+        or source.subentries
+        # Waiting for it instead could deadlock with a move in the other direction.
+        or source.setup_lock.locked()
+        or not source.state.recoverable
+    ):
+        return "move_failed"
+    registry = dr.async_get(hass)
+    # The line's setup registers its parent even when the source has no devices yet.
+    wanted = {(DOMAIN, source.data[CONF_HOST])}.union(
+        *(identifiers for _, identifiers in _line_devices(registry, source))
+    )
+    if any(
+        wanted & device.identifiers
+        for device in dr.async_entries_for_config_entry(registry, entry.entry_id)
+    ):
+        return "move_collision"
+    return None
+
+
+async def _async_move_entry(
+    hass: HomeAssistant, source: ConfigEntry, entry: ConfigEntry, name: str
+) -> str:
+    """Turn a separate converter entry into a line, keeping its registry rows; return the abort reason."""
+    manager = hass.config_entries
+    entities, registry = er.async_get(hass), dr.async_get(hass)
+    # Waits for a reload under way, and holds back the one for the new line until all is moved.
+    async with entry.setup_lock:
+        if refusal := _move_refusal(hass, source, entry):
+            return refusal
+        was_active = source.state is not ConfigEntryState.NOT_LOADED
+        if not await manager.async_unload(source.entry_id):
+            return "move_failed"
+        # Let a change that queued behind the unload take the lock, so that it is seen here.
+        await asyncio.sleep(0)
+        if refusal := _move_refusal(hass, source, entry):
+            present = manager.async_get_entry(source.entry_id) is source
+            if was_active and present and source.disabled_by is None:
+                manager.async_schedule_reload(source.entry_id)
+            return refusal
+        # No await from here to the removal, so nothing sees a half-moved converter.
+        host: str = source.data[CONF_HOST]
+        line = ConfigSubentry(
+            data=MappingProxyType(dict(source.data)), subentry_type="line", title=name, unique_id=host
+        )
+        manager.async_add_subentry(entry, line)
+        # Entities go first: Home Assistant deletes those left behind by a moved device.
+        for row in er.async_entries_for_config_entry(entities, source.entry_id):
+            entities.async_update_entity(
+                row.entity_id, config_entry_id=entry.entry_id, config_subentry_id=line.subentry_id
+            )
+        parent_id: str | None = None
+        for device, identifiers in _line_devices(registry, source):
+            registry.async_update_device(
+                device.id,
+                new_identifiers=identifiers,
+                # Setup lists them again; until then they could clash with a device of the
+                # receiving entry that Home Assistant split off a formerly shared one.
+                new_connections=set(),
+                new_config_entry_id=entry.entry_id,
+                new_config_subentry_id=line.subentry_id,
+                via_device_id=parent_id,
+            )
+            if (DOMAIN, host) in identifiers:
+                parent_id = device.id
+        await manager.async_remove(source.entry_id)
+    return "moved"
 
 
 class _ConverterForm:
@@ -403,11 +499,60 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class LineFlow(ConfigSubentryFlow):
-    """Add or edit one named converter."""
+    """Add, move in or edit one named converter."""
+
+    _offered = False
+
+    def _separate_entries(self) -> list[ConfigEntry]:
+        """Return the other entries that can become a line of this one."""
+        return [
+            entry for entry in self.hass.config_entries.async_entries(
+                DOMAIN, include_ignore=False, include_disabled=False
+            )
+            if entry.entry_id != self._entry_id and not entry.subentries
+        ]
+
+    async def async_step_source(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        self._offered = True
+        return self.async_show_menu(step_id="source", menu_options=["user", "move"])
+
+    async def async_step_move(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if user_input[CONF_NAME].strip():
+                # Either entry may have been removed while the form was open.
+                source = self.hass.config_entries.async_get_entry(user_input["entry"])
+                target = self.hass.config_entries.async_get_entry(self._entry_id)
+                if source is None or target is None:
+                    return self.async_abort(reason="move_failed")
+                return self.async_abort(
+                    reason=await _async_move_entry(self.hass, source, target, user_input[CONF_NAME])
+                )
+            errors[CONF_NAME] = "invalid_name"
+        schema = cast(Any, vol.Schema({
+            vol.Required(CONF_NAME): str,
+            vol.Required("entry"): SelectSelector(SelectSelectorConfig(options=[
+                SelectOptionDict(value=entry.entry_id, label=(
+                    entry.title if entry.title == entry.data[CONF_HOST]
+                    else f"{entry.title} ({entry.data[CONF_HOST]})"
+                )) for entry in self._separate_entries()
+            ])),
+        }))
+        return self.async_show_form(
+            step_id="move",
+            data_schema=self.add_suggested_values_to_schema(schema, user_input),
+            errors=errors,
+        )
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
+        if user_input is None and not self._offered and self._separate_entries():
+            return await self.async_step_source()
         form = _ConverterForm(self.hass, named=True)
         schema = form.initial(user_input)
         if user_input is not None:
