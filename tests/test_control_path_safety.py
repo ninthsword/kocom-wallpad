@@ -72,7 +72,8 @@ def _install_homeassistant_shims() -> None:
 
     _set_attributes(core, Context=_Context)
     config_entries = _module("homeassistant.config_entries")
-    _set_attributes(config_entries, ConfigEntry=object)
+    _set_attributes(config_entries, ConfigEntry=object, ConfigEntryState=object,
+                    SIGNAL_CONFIG_ENTRY_CHANGED="config_entry_changed")
 
     components = _module("homeassistant.components")
     climate = _module("homeassistant.components.climate")
@@ -174,7 +175,7 @@ def _install_homeassistant_shims() -> None:
     event = _module("homeassistant.helpers.event")
     _set_attributes(event, async_track_state_change_event=lambda *_args, **_kwargs: lambda: None)
     entity_platform = _module("homeassistant.helpers.entity_platform")
-    _set_attributes(entity_platform, AddEntitiesCallback=object)
+    _set_attributes(entity_platform, AddEntitiesCallback=object, AddConfigEntryEntitiesCallback=object)
     exceptions = _module("homeassistant.exceptions")
     _set_attributes(exceptions, HomeAssistantError=type("HomeAssistantError", (Exception,), {}))
     _set_attributes(helpers, entity=entity)
@@ -2410,7 +2411,7 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             events.append("forward")
 
         entry = create_autospec(ConfigEntry, instance=True,
-            entry_id="entry-id",
+            entry_id="entry-id", subentries={},
             data={"host": "wallpad.local", "port": 8899},
             async_on_unload=lambda callback: events.append(("unload", callback)),
         )
@@ -2467,7 +2468,7 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             events.append("forward")
 
         entry = create_autospec(ConfigEntry, instance=True,
-            entry_id="entry-id",
+            entry_id="entry-id", subentries={},
             data={"host": "wallpad.local", "port": 8899},
             async_on_unload=lambda callback: events.append(("unload", callback)),
         )
@@ -2832,6 +2833,48 @@ class CutoffReleaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(255, self.connection.sent[0][10])
         self.assertEqual(0, self.connection.sent[2][10])
         self.assertGreater(self.gateway._last_tx_monotonic, 0)
+
+    panel_on = bytes.fromhex("aa5530dc0054000eff0000000000000000006d0d0d")
+    panel_off = bytes.fromhex("aa5530dc0054000eff00ffffffffffffffff650d0d")
+
+    async def test_panel_cutoff_follows_only_the_acknowledged_button(self):
+        gateway = self.gateway
+        with self.assertNoLogs(gateway_module.LOGGER, "WARNING"):
+            # The panel's own requests, off and release, are not a state yet.
+            gateway.controller.feed(bytes.fromhex("aa5530bc000eff54000000000000000000004d0d0d"))
+            gateway.controller.feed(bytes.fromhex("aa5530bc000eff540000ffffffffffffffff450d0d"))
+            self.assertIsNone(gateway.registry.get(_CUTOFF_KEY))
+            for packet, expected in ((self.panel_on, True), (self.panel_off, False), (self.panel_on, True)):
+                gateway.controller.feed(packet)
+                state = gateway.registry.get(_CUTOFF_KEY)
+                assert state is not None
+                self.assertIs(expected, state.state)
+                self.assertEqual(Platform.BINARY_SENSOR, state.platform)
+        # One changed field at a time: type, header bytes, command, a mixed payload.
+        for index, value in ((3, 0xBC), (3, 0xDB), (2, 0x31), (4, 1), (9, 0x65), (10, 0), (17, 1)):
+            raw = bytearray(self.panel_off)
+            raw[index] = value
+            raw[18] = sum(raw[2:18]) % 256
+            gateway.controller.feed(bytes(raw))
+            state = gateway.registry.get(_CUTOFF_KEY)
+            assert state is not None
+            self.assertIs(True, state.state, index)
+
+    async def test_panel_release_never_adds_the_wallpad_release_frame(self):
+        self.start()
+        wallpad_off = bytes.fromhex("aa5530bc0001000eff660000000000000000600d0d")
+        self.gateway.controller.feed(wallpad_off)
+        # An equal state keeps the wallpad's packet in the registry, but the panel confirms it.
+        self.gateway._live_device_keys.clear()
+        self.gateway.controller.feed(self.panel_off)
+        self.assertTrue(self.gateway.is_device_state_confirmed(_CUTOFF_KEY))
+        with patch.object(gateway_module.asyncio, "sleep", new=AsyncMock()):
+            self.assertTrue(await self.send())
+            self.assertNotIn(_RELEASE_FRAME, self.connection.sent)
+            # A later wallpad report makes the option work again.
+            self.gateway.controller.feed(wallpad_off)
+            self.assertTrue(await self.send("turn_off"))
+        self.assertEqual(_RELEASE_FRAME, self.connection.sent[-1])
 
     async def test_disabled_unknown_restored_and_unconfirmed_cutoff_skip_delay(self):
         self.start()
@@ -3893,6 +3936,25 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         ):
             controller.feed(frame)
             self.assertEqual(expected, controller.generate_command(self.key, "turn_on")[0], frame.hex())
+
+    async def test_elevator_line_controls_call_and_confirmation_only(self):
+        controller = self.gateway.controller
+        panel_arrival = self.panel_report(3, 8)
+        for line, received, panel in (
+            ("wallpad", panel_arrival, False),
+            ("panel", self.arrival, True),
+            ("auto", panel_arrival, True),
+            ("auto", self.arrival, False),
+        ):
+            with self.subTest(line=line, panel=panel):
+                self.gateway.elevator_line = line
+                controller.feed(received)
+                self.assert_panel(False, "arrival", "8" if received == panel_arrival else "12")
+                packet, confirm, _ = controller.generate_command(self.key, "turn_on")
+                self.assertEqual(self.panel_call if panel else self.request, packet)
+                for frame, accepted in ((self.panel_ack, panel), (self.arrival, not panel)):
+                    controller.feed(frame)
+                    self.assertEqual(accepted, confirm(self.device(self.gateway, self.key)))
 
     async def test_panel_state_of_another_room_keeps_the_wallpad_call(self):
         controller = self.gateway.controller

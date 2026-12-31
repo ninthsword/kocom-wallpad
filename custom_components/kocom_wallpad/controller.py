@@ -56,6 +56,7 @@ REV_VENT_PRESET_MAP = {v: k for k, v in VENTILATION_PRESET_MAP.items()}
 # carries its calls and means room 0.
 ENTRANCE_PANEL = b"\x54\x00"
 PANEL_ELEVATOR_CALL = b"\x44\xff"
+ALL_LIGHTS = b"\x0e\xff"
 
 
 @dataclass(slots=True, frozen=True)
@@ -93,10 +94,16 @@ class PacketFrame:
             return (self.src[0], self.src[1])
         elif self.src[0] == 0x01:
             return (self.dest[0], self.dest[1])
-        for panel, elevator in ((self.dest, self.src), (self.src, self.dest)):
-            if panel == ENTRANCE_PANEL and elevator[0] == 0x44:
-                return (0x44, 0 if elevator == PANEL_ELEVATOR_CALL else elevator[1])
+        for panel, device in ((self.dest, self.src), (self.src, self.dest)):
+            if panel == ENTRANCE_PANEL and device[0] == 0x44:
+                return (0x44, 0 if device == PANEL_ELEVATOR_CALL else device[1])
+            if panel == ENTRANCE_PANEL and device == ALL_LIGHTS:
+                return (0x0E, 0xFF)
         return (0, 0)
+
+    @property
+    def is_from_or_to_panel(self) -> bool:
+        return ENTRANCE_PANEL in (self.dest, self.src)
 
     @property
     def dev_type(self) -> DeviceType:
@@ -140,6 +147,8 @@ class KocomController:
         self._revert_candidates: dict[int, _RevertCandidate] = {}
         self._change_sequence = 0
         self._cutoff_release_echo: bytes | None = None
+        # Form of the latest cutoff report; the registry keeps an older packet when the state is equal.
+        self.cutoff_from_panel = False
         self._warned_peers: set[tuple[bytes, bytes]] = set()
         # Rooms whose latest elevator state frame came from the entrance panel line.
         self._panel_elevators: set[int] = set()
@@ -480,15 +489,29 @@ class KocomController:
             self.gateway.on_device_state(dev_state)
             
     def _handle_cutoff_switch(self, frame: PacketFrame) -> DeviceState | None:
-        if frame.command in (0x65, 0x66):
+        if frame.is_from_or_to_panel:
+            # The panel's button counts only once it is acknowledged; its zeros mean all lights off.
+            accepted = (
+                frame.raw[2] == 0x30
+                and 0xDC <= frame.raw[3] <= 0xDF
+                and frame.raw[4] == 0x00
+                and frame.dest == ENTRANCE_PANEL
+                and frame.command == 0x00
+                and frame.payload in (bytes(8), b"\xff" * 8)
+            )
+            cutoff = frame.payload == bytes(8)
+        else:
+            accepted = frame.command in (0x65, 0x66)
+            cutoff = frame.command == 0x65
+        if accepted:
+            self.cutoff_from_panel = frame.is_from_or_to_panel
             key = DeviceKey(
                 device_type=DeviceType.LIGHTCUTOFF,
                 room_index=255,
                 device_index=0,
                 sub_type=SubType.NONE,
             )
-            state = frame.command == 0x65
-            dev = DeviceState(key=key, platform=Platform.BINARY_SENSOR, attribute={}, state=state)
+            dev = DeviceState(key=key, platform=Platform.BINARY_SENSOR, attribute={}, state=cutoff)
             return dev
 
     def _handle_switch(self, frame: PacketFrame) -> list[DeviceState] | None:
@@ -802,7 +825,7 @@ class KocomController:
         return states
 
     def _handle_elevator(self, frame: PacketFrame) -> list[DeviceState]:
-        if ENTRANCE_PANEL in (frame.dest, frame.src):
+        if frame.is_from_or_to_panel:
             return self._handle_panel_elevator(frame)
         if (
             frame.raw[2] == 0x30
@@ -976,7 +999,10 @@ class KocomController:
 
     def _uses_panel_call(self, key: DeviceKey) -> bool:
         # Only room 0 has a known panel call.
-        return key.room_index == 0 and 0 in self._panel_elevators
+        if key.room_index != 0:
+            return False
+        line = getattr(self.gateway, "elevator_line", "auto")
+        return line == "panel" or (line == "auto" and 0 in self._panel_elevators)
 
     def _expect_for_elevator(self, key: DeviceKey, action: str) -> tuple[Predicate, float]:
         if action != "turn_on":

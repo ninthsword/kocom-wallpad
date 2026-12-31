@@ -26,6 +26,8 @@ PACKET_LEN = 21
 
 CONF_CUTOFF_RELEASE_AFTER_LIGHT = "cutoff_release_after_light"
 CONF_CONNECTED_DEVICES = "connected_devices"
+CONF_ELEVATOR_LINE = "elevator_line"
+ELEVATOR_LINES = ("auto", "wallpad", "panel")
 CONF_ACK_WAIT = "ack_wait"
 CONF_REPORT_WAIT = "report_wait"
 CONF_BOILER_TARGET_HOLD = "boiler_target_hold"
@@ -127,6 +129,12 @@ CONNECTED_DEVICE_OPTIONS = tuple(
     option for kind in CONNECTED_DEVICE_KINDS
     for option in ((kind, VIRTUAL_GASVALVE) if kind == "gasvalve" else (kind,))
 )
+
+
+def elevator_line(data: object) -> str:
+    """Use automatic discovery for legacy or malformed entries."""
+    value = data.get(CONF_ELEVATOR_LINE) if isinstance(data, Mapping) else None
+    return value if isinstance(value, str) and value in ELEVATOR_LINES else "auto"
 
 
 def normalize_connected_devices(value: object) -> list[str]:

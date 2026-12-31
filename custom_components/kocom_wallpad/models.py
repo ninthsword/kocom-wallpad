@@ -90,4 +90,4 @@ class DeviceState(_DeviceStateMetadata):
     key: DeviceKey
     platform: Platform
     attribute: dict[str, Any] 
-    state: dict[str, Any] | bool | int | float | str
+    state: dict[str, Any] | bool | int | float | str | None

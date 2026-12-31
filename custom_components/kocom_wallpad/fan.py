@@ -8,15 +8,14 @@ from homeassistant.components.fan import FanEntity, FanEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.percentage import (
     ordered_list_item_to_percentage,
     percentage_to_ordered_list_item,
 )
 
-from .const import DOMAIN
-from .entity_base import KocomBaseEntity
+from . import gateways
+from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
 
@@ -27,27 +26,8 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Kocom fan platform."""
-    gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
-
-    @callback
-    def async_add_fan(devices=None):
-        """Add fan entities."""
-        if devices is None:
-            devices = gateway.get_devices_from_platform(Platform.FAN)
-
-        entities: list[KocomFan] = []
-        for dev in devices:
-            entity = KocomFan(gateway, dev)
-            entities.append(entity)
-        if entities:
-            async_add_entities(entities)
-
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, gateway.async_signal_new_device(Platform.FAN), async_add_fan
-        )
-    )
-    async_add_fan()
+    for gateway in gateways(hass, entry):
+        setup_entities(gateway, Platform.FAN, KocomFan, async_add_entities)
 
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.

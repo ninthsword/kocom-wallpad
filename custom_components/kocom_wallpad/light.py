@@ -8,12 +8,11 @@ from homeassistant.components.light import LightEntity
 from homeassistant.components.light.const import ColorMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
-from .entity_base import KocomBaseEntity
+from . import gateways
+from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
 
@@ -24,27 +23,8 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback
 ) -> None:
     """Set up Kocom light platform."""
-    gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
-
-    @callback
-    def async_add_light(devices=None):
-        """Add light entities."""
-        if devices is None:
-            devices = gateway.get_devices_from_platform(Platform.LIGHT)
-
-        entities: list[KocomLight] = []
-        for dev in devices:
-            entity = KocomLight(gateway, dev)
-            entities.append(entity)
-        if entities:
-            async_add_entities(entities)
-
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, gateway.async_signal_new_device(Platform.LIGHT), async_add_light
-        )
-    )
-    async_add_light()
+    for gateway in gateways(hass, entry):
+        setup_entities(gateway, Platform.LIGHT, KocomLight, async_add_entities)
 
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.

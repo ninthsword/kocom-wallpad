@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from math import isfinite
@@ -53,6 +53,7 @@ from .const import (
     DeviceType,
     SubType,
     connected_devices,
+    elevator_line,
     thermostat_waits,
 )
 from .controller import (
@@ -293,16 +294,23 @@ class KocomGateway:
         hass: HomeAssistant, 
         entry: ConfigEntry,
         host: str,
-        port: int | None
+        port: int | None,
+        subentry_id: str | None = None,
+        line_name: str | None = None,
     ) -> None:
         """Initialize the gateway."""
         self.hass = hass
         self.entry = entry
+        self.subentry_id = subentry_id
+        self.line_name = line_name
+        self.platform_unsubs: list[Callable[[], None]] = []
+        self._opening: asyncio.Task[bool] | None = None
         self.device_registry_id: str | None = None
         self.host = host
         self.port = port
-        self.ack_wait, self.report_wait, _ = thermostat_waits(getattr(entry, "data", None))
-        self._connected_devices = frozenset(connected_devices(getattr(entry, "data", None)))
+        self.ack_wait, self.report_wait, _ = thermostat_waits(self.settings)
+        self._connected_devices = frozenset(connected_devices(self.settings))
+        self.elevator_line = elevator_line(self.settings)
         self.conn = AsyncConnection(host=host, port=port)
         self.controller = KocomController(self)
         self.registry = EntityRegistry()
@@ -315,6 +323,7 @@ class KocomGateway:
         self._bootstrap_query_tasks: set[asyncio.Task] = set()
         self._pendings: list[_PendingWaiter] = []
         self._last_rx_monotonic: float = 0.0
+        self._chunk_received_at: float | None = None
         self._last_tx_monotonic: float = 0.0
         self._elevator_call_polls: dict[int, tuple[asyncio.TimerHandle, bytes]] = {}
         self._restore_mode: bool = False
@@ -336,22 +345,40 @@ class KocomGateway:
         self._thermostat_writes: dict[int, _ThermostatWrite] = {}
         self._after_command_queries: set[int] = set()
         self._command_watches: dict[int, _CommandWatch] = {}
-        self._boiler_sources, _ = boiler_sources(getattr(entry, "data", None))
+        self._boiler_sources, _ = boiler_sources(self.settings)
         self._boiler_unsubscribe: Callable[[], None] | None = None
         self._boiler_freshness_timer: asyncio.TimerHandle | None = None
         self._target_holds: dict[int, _TargetHold] = {}
         self._target_hold_ends: dict[int, _TargetHoldEnd] = {}
         self.virtual_gasvalve: VirtualGasValve | None = None
-        virtual_settings, virtual_problem = virtual_gasvalve_settings(getattr(entry, "data", None))
+        virtual_settings, virtual_problem = virtual_gasvalve_settings(self.settings)
         if virtual_settings is not None:
             self.virtual_gasvalve = VirtualGasValve(self, virtual_settings)
         elif virtual_problem is not None:
             LOGGER.warning("가스밸브 가상 단말기를 사용하지 않습니다: %s", virtual_problem)
 
+    @property
+    def settings(self) -> Mapping[str, Any]:
+        if self.subentry_id is None:
+            return getattr(self.entry, "data", {})
+        line = self.entry.subentries.get(self.subentry_id)
+        return line.data if line is not None else {}
+
     async def async_start(self) -> None:
         self._stopping = False
         LOGGER.info("게이트웨이를 시작합니다: %s:%s", self.host, self.port or "")
-        await self.conn.open()
+        if self.subentry_id is None:
+            self._opening = asyncio.create_task(self.conn.open())
+            try:
+                await self._opening
+            except asyncio.CancelledError:
+                if not self._stopping:
+                    raise
+                return
+            finally:
+                self._opening = None
+            if self._stopping:
+                return
         self._last_rx_monotonic = self.conn.idle_since()
         self._last_tx_monotonic = self.conn.idle_since()
         self._task_reader = asyncio.create_task(self._read_loop())
@@ -365,8 +392,25 @@ class KocomGateway:
                 self.hass, self._boiler_sources.entities, self._on_boiler_state_change
             )
 
+    @staticmethod
+    async def _async_end_task(task: asyncio.Task | None) -> None:
+        """Cancel and join a task; one that had already failed must not stop the cleanup."""
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            LOGGER.exception("작업이 오류로 끝나 있었습니다")
+
     async def async_stop(self, event: Event | None = None) -> None:
         self._stopping = True
+        await self._async_end_task(self._opening)
+        for unsubscribe in self.platform_unsubs:
+            unsubscribe()
+        self.platform_unsubs.clear()
         self._cancel_elevator_call_polls()
         if self.virtual_gasvalve is not None:
             await self.virtual_gasvalve.async_stop()
@@ -377,20 +421,11 @@ class KocomGateway:
         self._warned_thermostat_rooms.clear()
         self.controller.clear_change_record()
         LOGGER.info("게이트웨이를 종료합니다: %s:%s", self.host, self.port or "")
-        if self._task_reader:
-            self._task_reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task_reader
-        if self._task_freshness_queries:
-            self._task_freshness_queries.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task_freshness_queries
-            self._task_freshness_queries = None
+        await self._async_end_task(self._task_reader)
+        await self._async_end_task(self._task_freshness_queries)
+        self._task_freshness_queries = None
         await self._cancel_bootstrap_queries()
-        if self._task_sender:
-            self._task_sender.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task_sender
+        await self._async_end_task(self._task_sender)
         self._resolve_pending(False)
         self._resolve_queued(False)
         await self.conn.close()
@@ -430,9 +465,11 @@ class KocomGateway:
 
         if kind == "wallpad_ack" or (kind == "report" and stats.ack_seen):
             self._last_thermostat_activity = now
-            # A frame may be processed before a due timer gets its turn.
+            # A frame may be processed before a due timer gets its turn. State listeners run
+            # inside earlier frames of a chunk and can take long, so its arrival decides.
+            arrived = now if self._chunk_received_at is None else self._chunk_received_at
             for key, timer in tuple(self._pending_reports.items()):
-                if timer.when() <= now:
+                if timer.when() <= arrived:
                     self._expire_report(key)
             key = (room, frame.payload)
             previous = self._pending_reports.pop(key, None)
@@ -988,7 +1025,11 @@ class KocomGateway:
                 chunk = await self.conn.recv(512, RECV_POLL_SEC)
                 if chunk:
                     self._last_rx_monotonic = asyncio.get_running_loop().time()
-                    self.controller.feed(chunk)
+                    self._chunk_received_at = self._last_rx_monotonic
+                    try:
+                        self.controller.feed(chunk)
+                    finally:
+                        self._chunk_received_at = None
                 elif not self.conn._is_connected():
                     self._sync_connection_availability()
         except asyncio.CancelledError:
@@ -1273,6 +1314,7 @@ class KocomGateway:
         if connected:
             self._schedule_bootstrap_queries()
             self.queue_virtual_gasvalve_report()
+        async_dispatcher_send(self.hass, self.async_signal_connection_updated())
         for platform_states in self.registry.by_platform.values():
             for dev in platform_states.values():
                 async_dispatcher_send(
@@ -1494,6 +1536,9 @@ class KocomGateway:
     def async_signal_target_updated(self, unique_id: str) -> str:
         return f"{DOMAIN}_target_updated_{self.host}_{unique_id}"
 
+    def async_signal_connection_updated(self) -> str:
+        return f"{DOMAIN}_connection_{self.host}"
+
     def get_devices_from_platform(self, platform: Platform) -> list[DeviceState]:
         return self.registry.all_by_platform(platform)
 
@@ -1528,12 +1573,24 @@ class KocomGateway:
             entities = er.async_entries_for_config_entry(entity_registry, self.entry.entry_id)
             self._bootstrap_registry_keys.clear()
             for entity in entities:
+                if getattr(entity, "config_subentry_id", None) != self.subentry_id:
+                    continue
                 key = self._bootstrap_key_from_entity_entry(entity)
                 if key is not None:
                     self._bootstrap_registry_keys.add(key)
                 await self._async_put_entity_dispatch_packet(entity.entity_id)
         finally:
             self._restore_mode = False
+
+        if self.elevator_line != "auto" and self._is_device_selected(DeviceType.ELEVATOR):
+            for subtype, platform in (
+                (SubType.NONE, Platform.SWITCH),
+                (SubType.DIRECTION, Platform.SENSOR),
+                (SubType.FLOOR, Platform.SENSOR),
+            ):
+                key = DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype)
+                if self.registry.get(key) is None:
+                    self.registry.upsert(DeviceState(key, platform, {}, None))
 
     @staticmethod
     def _bootstrap_key_from_entity_entry(entity: object) -> DeviceKey | None:
@@ -1978,7 +2035,7 @@ class KocomGateway:
                 item.key.device_type == DeviceType.LIGHT
                 and item.key.room_index != 255
                 and item.action in ("turn_on", "turn_off")
-                and self.entry.data.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT) is True
+                and self.settings.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT) is True
                 and not item.future.done()
                 and not self._stopping
                 and self.conn._is_connected()
@@ -1986,6 +2043,8 @@ class KocomGateway:
                 and self.is_device_state_confirmed(cutoff_key)
                 and cutoff is not None
                 and cutoff.state is False
+                # The release recipe addresses the wallpad's own light line only.
+                and not self.controller.cutoff_from_panel
             )
 
         if not eligible():

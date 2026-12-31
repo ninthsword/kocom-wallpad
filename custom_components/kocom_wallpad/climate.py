@@ -19,8 +19,9 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoredExtraData
 
-from .const import DOMAIN, EVENT_THERMOSTAT_CHANGED, DeviceType, SubType
-from .entity_base import KocomBaseEntity
+from . import gateways
+from .const import EVENT_THERMOSTAT_CHANGED, DeviceType, SubType
+from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
 
@@ -36,27 +37,8 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Kocom climate platform."""
-    gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
-
-    @callback
-    def async_add_climate(devices=None):
-        """Add climate entities."""
-        if devices is None:
-            devices = gateway.get_devices_from_platform(Platform.CLIMATE)
-
-        entities: list[KocomClimate] = []
-        for dev in devices:
-            entity = KocomClimate(gateway, dev)
-            entities.append(entity)
-        if entities:
-            async_add_entities(entities)
-
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, gateway.async_signal_new_device(Platform.CLIMATE), async_add_climate
-        )
-    )
-    async_add_climate()
+    for gateway in gateways(hass, entry):
+        setup_entities(gateway, Platform.CLIMATE, KocomClimate, async_add_entities)
 
 
 class KocomClimate(KocomBaseEntity, ClimateEntity):

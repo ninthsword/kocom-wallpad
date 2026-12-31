@@ -9,12 +9,12 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, DeviceType
-from .entity_base import KocomBaseEntity
+from . import gateways
+from .const import DeviceType
+from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
 
@@ -25,27 +25,8 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Kocom sensor platform."""
-    gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
-
-    @callback
-    def async_add_sensor(devices=None):
-        """Add sensor entities."""
-        if devices is None:
-            devices = gateway.get_devices_from_platform(Platform.SENSOR)
-
-        entities: list[KocomSensor] = []
-        for dev in devices:
-            entity = KocomSensor(gateway, dev)
-            entities.append(entity)
-        if entities:
-            async_add_entities(entities)
-
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, gateway.async_signal_new_device(Platform.SENSOR), async_add_sensor
-        )
-    )
-    async_add_sensor()
+    for gateway in gateways(hass, entry):
+        setup_entities(gateway, Platform.SENSOR, KocomSensor, async_add_entities)
 
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.
