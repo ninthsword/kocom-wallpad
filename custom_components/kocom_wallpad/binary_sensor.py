@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -81,7 +81,8 @@ class KocomVirtualGasValve(BinarySensorEntity):
             manufacturer="KOCOM",
             model="가스밸브 가상 단말기",
             name=f"{gateway.line_name} 가스밸브 가상 단말기" if gateway.line_name else "가스밸브 가상 단말기",
-            via_device_id=gateway.device_registry_id,
+            # Setup registers the parent device before it creates entities.
+            via_device_id=cast(str, gateway.device_registry_id),
         )
         self._refresh()
 

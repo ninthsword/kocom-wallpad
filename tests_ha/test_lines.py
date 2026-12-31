@@ -410,3 +410,27 @@ async def test_stop_joins_open_and_workers_once(hass, rig, caplog, pending):
             assert gateway._opening is None and not gateway.conn._is_connected()
             for task in (gateway._task_reader, gateway._task_sender, gateway._task_freshness_queries):
                 assert task is None or task.done()
+
+
+@pytest.mark.asyncio
+async def test_failed_worker_does_not_keep_other_converters_running(hass, rig, caplog):
+    entry = rig.entry
+    await _line(hass, entry, FIRST)
+    await _line(hass, entry, SECOND)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    running = _running(hass, entry)
+    assert set(running) == {MAIN, FIRST, SECOND}
+
+    async def fail():
+        raise LookupError("synthetic worker failure")
+
+    for gateway in running.values():
+        await gateway._async_end_task(gateway._task_reader)
+        gateway._task_reader = asyncio.create_task(fail())
+    await asyncio.sleep(0)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert caplog.text.count("LookupError: synthetic worker failure") == 3
+    for gateway in running.values():
+        assert rig.stops[gateway] == 1 and not gateway.conn._is_connected()
+        assert gateway._task_sender is not None and gateway._task_sender.done()

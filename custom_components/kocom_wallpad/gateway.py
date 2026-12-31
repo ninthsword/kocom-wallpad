@@ -391,12 +391,22 @@ class KocomGateway:
                 self.hass, self._boiler_sources.entities, self._on_boiler_state_change
             )
 
+    @staticmethod
+    async def _async_end_task(task: asyncio.Task | None) -> None:
+        """Cancel and join a task; one that had already failed must not stop the cleanup."""
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            LOGGER.exception("작업이 오류로 끝나 있었습니다")
+
     async def async_stop(self, event: Event | None = None) -> None:
         self._stopping = True
-        if self._opening is not None:
-            self._opening.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._opening
+        await self._async_end_task(self._opening)
         for unsubscribe in self.platform_unsubs:
             unsubscribe()
         self.platform_unsubs.clear()
@@ -410,20 +420,11 @@ class KocomGateway:
         self._warned_thermostat_rooms.clear()
         self.controller.clear_change_record()
         LOGGER.info("게이트웨이를 종료합니다: %s:%s", self.host, self.port or "")
-        if self._task_reader:
-            self._task_reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task_reader
-        if self._task_freshness_queries:
-            self._task_freshness_queries.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task_freshness_queries
-            self._task_freshness_queries = None
+        await self._async_end_task(self._task_reader)
+        await self._async_end_task(self._task_freshness_queries)
+        self._task_freshness_queries = None
         await self._cancel_bootstrap_queries()
-        if self._task_sender:
-            self._task_sender.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task_sender
+        await self._async_end_task(self._task_sender)
         self._resolve_pending(False)
         self._resolve_queued(False)
         await self.conn.close()
