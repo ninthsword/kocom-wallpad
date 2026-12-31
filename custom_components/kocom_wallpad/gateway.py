@@ -2002,6 +2002,8 @@ class KocomGateway:
                 and self.is_device_state_confirmed(cutoff_key)
                 and cutoff is not None
                 and cutoff.state is False
+                # The release recipe addresses the wallpad's own light line only.
+                and not self.controller.cutoff_from_panel
             )
 
         if not eligible():
