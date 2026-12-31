@@ -3751,6 +3751,224 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["통신 상대를 식별하지 못했습니다: dest=5400, src=3603"],
                          [record.getMessage() for record in logs.records])
 
+    panel_call = bytes.fromhex("aa5530bc0044ff5400010100000000000000850d0d")
+    panel_ack = bytes.fromhex("aa5530dc00540044ff010100000000000000a50d0d")
+
+    @staticmethod
+    def altered(packet: bytes, **changes: int) -> bytes:
+        """Return the frame with bytes replaced by position (b3=...) and a valid checksum."""
+        raw = bytearray(packet)
+        for name, value in changes.items():
+            raw[int(name[1:])] = value
+        raw[18] = sum(raw[2:18]) % 256
+        return bytes(raw)
+
+    def panel_report(self, direction: int, floor: int, room: int = 0) -> bytes:
+        return self.altered(bytes.fromhex("aa5530bc0054004400010000000000000000000d0d"),
+                            b8=room, b10=direction, b11=floor)
+
+    def assert_panel(self, active: bool, direction: str, floor: str | None):
+        self.assert_call(active, direction)
+        device = self.gateway.registry.get(self.floor)
+        self.assertEqual(floor, device.state if device is not None else None)
+
+    async def test_panel_call_sequence_replay(self):
+        feed = self.gateway.controller.feed
+        with self.assertNoLogs(gateway_module.LOGGER, "WARNING"):
+            feed(self.panel_call)
+            self.assertEqual({}, self.gateway.registry._states)
+            feed(self.panel_ack)
+            self.assert_panel(True, "called", None)
+            for direction, floor, count, expected in (
+                (0, 0x08, 4, (True, "called", "8")),
+                (2, 0x08, 1, (True, "upward", "8")),
+                (2, 0x09, 2, (True, "upward", "9")),
+                (2, 0x0A, 3, (True, "upward", "10")),
+                (2, 0x0B, 1, (True, "upward", "11")),
+                (1, 0x0C, 6, (True, "downward", "12")),
+                (3, 0x0C, 1, (False, "arrival", "12")),
+            ):
+                for _ in range(count):
+                    feed(self.panel_report(direction, floor))
+                    self.assert_panel(*expected)
+                    feed(self.altered(self.panel_call, b3=0xDC, b10=direction))
+                    self.assert_panel(*expected)
+        self.assertFalse(self.gateway._elevator_call_polls)
+        self.assertEqual({"9-0_0-0", "9-0_0-1", "9-0_0-2"},
+                         {device.key.unique_id for device in self.gateway.registry._states.values()})
+        self.assertEqual([], self.connection.sent)
+
+    async def test_only_exact_panel_elevator_frames_set_state(self):
+        report = self.panel_report(2, 0x09)
+        ignored = [
+            self.panel_call,
+            *(self.altered(self.panel_call, b3=0xDC, b10=direction) for direction in range(4)),
+            *(self.altered(report, **change) for change in (
+                {"b2": 0x31}, {"b3": 0xBB}, {"b3": 0xC0}, {"b3": 0xDC}, {"b4": 1}, {"b6": 1},
+                {"b8": 0xFF}, {"b9": 0}, {"b10": 4}, {"b10": 0xFF},
+            )),
+            *(self.altered(self.panel_ack, **change) for change in (
+                {"b2": 0x31}, {"b3": 0xDB}, {"b3": 0xE0}, {"b3": 0xBC}, {"b4": 1}, {"b8": 0}, {"b8": 1},
+                {"b9": 0}, {"b10": 0}, {"b10": 2},
+            )),
+            report[:18] + bytes((report[18] ^ 1,)) + report[19:],
+        ]
+        for packet in ignored:
+            self.gateway.controller.feed(packet)
+            self.assertEqual({}, self.gateway.registry._states, packet.hex())
+            self.assertFalse(self.gateway._elevator_call_polls)
+        # Ignored frames do not select the panel call either.
+        self.assertEqual(self.request, self.gateway.controller.generate_command(self.key, "turn_on")[0])
+
+    async def test_panel_floor_and_idle_states(self):
+        feed = self.gateway.controller.feed
+        feed(self.panel_report(0, 0x00))
+        self.assert_panel(False, "idle", None)
+        self.assertFalse(self.gateway._elevator_call_polls)
+        for floor, shown in ((0x82, "B2"), (0x00, "B2"), (0x7F, "127"), (0x90, "144"), (0x0C, "12")):
+            feed(self.panel_report(1, floor))
+            self.assert_panel(True, "downward", shown)
+        feed(self.panel_ack)
+        self.assert_panel(True, "called", "12")
+        # A call shown in an earlier connection does not hold an idle report.
+        self.gateway._live_device_keys.clear()
+        feed(self.panel_report(0, 0x0C))
+        self.assert_panel(False, "idle", "12")
+        self.assertFalse(self.gateway._elevator_call_polls)
+
+    async def test_panel_silence_ends_the_display(self):
+        gateway = self.gateway
+        loop = asyncio.get_running_loop()
+        with patch.object(gateway_module, "ELEVATOR_CALL_POLL_TIMEOUT_SEC", 0.05):
+            for frames in ((self.panel_ack,), (self.panel_ack, self.panel_report(0, 8)), (self.panel_report(2, 8),)):
+                for frame in frames:
+                    gateway.controller.feed(frame)
+                self.assertIs(True, self.device(gateway, self.key).state)
+                await asyncio.sleep(0.1)
+                self.assert_call(False, "unknown")
+                self.assertFalse(gateway._elevator_call_polls)
+            self.assert_panel(False, "unknown", "8")
+        gateway.controller.feed(self.panel_ack)
+        for frame in (self.panel_ack, self.panel_report(0, 8), self.panel_report(2, 8), self.panel_report(2, 8)):
+            previous, _ = gateway._elevator_call_polls[0]
+            gateway.controller.feed(frame)
+            self.assertTrue(previous.cancelled())
+            timer, _ = gateway._elevator_call_polls[0]
+            self.assertAlmostEqual(3, timer.when() - loop.time(), delta=0.1)
+        gateway.controller.feed(self.altered(self.panel_call, b3=0xDC, b10=2))
+        self.assertIs(timer, gateway._elevator_call_polls[0][0])
+        gateway.controller.feed(self.panel_report(3, 8))
+        self.assertTrue(timer.cancelled())
+        self.assertFalse(gateway._elevator_call_polls)
+
+    async def test_panel_expiry_is_cancelled_by_idle_disconnection_and_stop(self):
+        gateway = self.gateway
+        gateway._connection_available = True
+        gateway.controller.feed(self.panel_report(1, 8))
+        timer, _ = gateway._elevator_call_polls[0]
+        gateway.controller.feed(self.panel_report(0, 8))
+        self.assertTrue(timer.cancelled())
+        self.assert_call(False, "idle")
+        gateway.controller.feed(self.panel_ack)
+        timer, _ = gateway._elevator_call_polls[0]
+        self.connection.connected = False
+        gateway._sync_connection_availability()
+        self.assertTrue(timer.cancelled())
+        self.connection.connected = True
+        gateway._sync_connection_availability()
+        gateway.controller.feed(self.panel_ack)
+        timer, _ = gateway._elevator_call_polls[0]
+        await gateway.async_stop()
+        self.assertTrue(timer.cancelled())
+
+    async def test_call_form_follows_the_latest_elevator_state_frame(self):
+        controller = self.gateway.controller
+        for frame, expected in (
+            (self.panel_report(3, 8), self.panel_call),
+            (self.request, self.panel_call),  # a wallpad call echo is not a state frame
+            (self.arrival, self.request),
+            (self.panel_call, self.request),
+            (self.panel_ack, self.panel_call),
+            (self.poll, self.request),
+        ):
+            controller.feed(frame)
+            self.assertEqual(expected, controller.generate_command(self.key, "turn_on")[0], frame.hex())
+
+    async def test_panel_state_of_another_room_keeps_the_wallpad_call(self):
+        controller = self.gateway.controller
+        key = DeviceKey(DeviceType.ELEVATOR, 1, 0, SubType.NONE)
+        controller.feed(self.panel_report(2, 8, room=1))
+        self.assertIs(True, self.device(self.gateway, key).state)
+        self.assertIsNone(self.gateway.registry.get(self.key))
+        packet, predicate, _ = controller.generate_command(key, "turn_on")
+        self.assertEqual(self.altered(self.request, b8=1), packet)
+        device = DeviceState(key, Platform.SWITCH, {}, False)
+        device._packet = self.altered(self.arrival, b8=1)
+        self.assertTrue(predicate(device))
+
+    async def test_restored_panel_packet_selects_the_panel_call(self):
+        for packet in (self.panel_ack, self.panel_report(2, 8), self.panel_report(3, 8)):
+            fresh = await self.restore_saved(packet)
+            self.assertFalse(fresh._elevator_call_polls)
+            self.assertIsNone(KocomSwitch(fresh, self.device(fresh, self.key)).is_on)
+            call, predicate, _ = fresh.controller.generate_command(self.key, "turn_on")
+            self.assertEqual(self.panel_call, call)
+            waiter = fresh._register_confirmation(self.key, predicate)
+            with patch.object(fresh, "_restore_mode", True):
+                fresh.controller.feed(self.panel_ack)
+            self.assertFalse(waiter.future.done())
+            fresh._resolve_pending(False)
+
+    async def test_panel_call_retries_and_accepts_only_a_fresh_acknowledgement(self):
+        self.gateway.controller.feed(self.panel_ack)
+        self.start()
+        replies = [
+            self.panel_call, self.altered(self.panel_call, b3=0xDC, b10=1), self.arrival,
+            *(self.panel_report(direction, 8) for direction in range(4)),
+        ]
+        for reply in (None, *replies):
+            with self.subTest(reply=reply and reply.hex()), patch.object(gateway_module, "SEND_RETRY_MAX", 1):
+                self.gateway.controller.feed(self.panel_ack)
+                self.connection.on_send = lambda _packet, reply=reply: self.gateway.controller.feed(reply or b"")
+                self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+        self.gateway.controller.feed(self.panel_report(3, 8))
+        self.connection.sent.clear()
+        self.connection.on_send = None
+        self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+        self.assertEqual([self.altered(self.panel_call, b3=sequence) for sequence in (0xBC, 0xBD, 0xBE)],
+                         self.connection.sent)
+        for sequence in (0xDC, 0xDD, 0xDE, 0xDF):
+            self.connection.on_send = lambda _packet, sequence=sequence: self.gateway.controller.feed(
+                self.altered(self.panel_ack, b3=sequence))
+            self.assertTrue(await self.gateway.async_send_action(self.key, "turn_on"))
+            self.assertEqual(self.panel_call, self.connection.sent[-1])
+
+    async def test_panel_expiry_of_an_acknowledgement_cannot_confirm_a_pending_call(self):
+        gateway = self.gateway
+        with patch.object(gateway_module, "ELEVATOR_CALL_POLL_TIMEOUT_SEC", 0.02):
+            gateway.controller.feed(self.panel_ack)
+        _, predicate, _ = gateway.controller.generate_command(self.key, "turn_on")
+        waiter = gateway._register_confirmation(self.key, predicate)
+        await asyncio.sleep(0.06)
+        self.assert_call(False, "unknown")
+        self.assertEqual(self.panel_ack, self.device(gateway, self.key)._packet)
+        self.assertFalse(waiter.future.done())
+        gateway.controller.feed(self.panel_ack)
+        self.assertTrue(waiter.future.done())
+
+    async def test_unidentified_peers_warn_once_per_pair(self):
+        pairs = ("54003600", "36005400", "540036ff")
+        with self.assertLogs(gateway_module.LOGGER, "WARNING") as logs:
+            for _ in range(3):
+                for pair in pairs:
+                    raw = bytearray(self.poll)
+                    raw[5:9] = bytes.fromhex(pair)
+                    self.gateway.controller.feed(self.altered(bytes(raw)))
+                self.gateway.controller.feed(self.panel_report(2, 8))
+                self.gateway.controller.clear_change_record()
+        self.assertEqual([f"통신 상대를 식별하지 못했습니다: dest={pair[:4]}, src={pair[4:]}" for pair in pairs],
+                         [record.getMessage() for record in logs.records])
+
     async def test_elevator_off_and_unsupported_actions_rejected_before_send(self):
         self.gateway.controller.feed(self.arrival)
         device = self.gateway.registry.get(self.key)

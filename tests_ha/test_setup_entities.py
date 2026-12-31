@@ -535,6 +535,9 @@ async def test_fan_first_and_later_known_presets_reach_real_consumer(hass, first
 
 ELEVATOR_REQUEST = bytes.fromhex("aa5530bc0001004400010000000000000000320d0d")
 ELEVATOR_ARRIVAL = bytes.fromhex("aa5530bc0001004400000331320000000000970d0d")
+PANEL_ELEVATOR_CALL = bytes.fromhex("aa5530bc0044ff5400010100000000000000850d0d")
+PANEL_ELEVATOR_ACK = bytes.fromhex("aa5530dc00540044ff010100000000000000a50d0d")
+PANEL_ELEVATOR_ARRIVAL = bytes.fromhex("aa5530bc005400440001030c000000000000940d0d")
 
 
 @asynccontextmanager
@@ -634,6 +637,20 @@ async def test_restored_legacy_elevator_request_packet_allows_first_call(hass):
         assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.NONE))._packet == ELEVATOR_REQUEST
         await elevator_service(hass, ids, "turn_on")
         assert sent == [ELEVATOR_REQUEST]
+        assert elevator_states(hass, ids) == ["off", "arrival", "12"]
+
+
+@pytest.mark.asyncio
+async def test_restored_panel_elevator_sends_the_panel_call(hass):
+    async with restored_elevator(hass, PANEL_ELEVATOR_ARRIVAL) as (gateway, ids, sent, response, _connected):
+        assert elevator_states(hass, ids) == ["unknown", "unknown", "unknown"]
+        assert not gateway._elevator_call_polls
+        response[0] = PANEL_ELEVATOR_ACK
+        await elevator_service(hass, ids, "turn_on")
+        assert sent == [PANEL_ELEVATOR_CALL]
+        assert elevator_states(hass, ids) == ["on", "called", "unknown"]
+        gateway.controller.feed(PANEL_ELEVATOR_ARRIVAL)
+        await hass.async_block_till_done()
         assert elevator_states(hass, ids) == ["off", "arrival", "12"]
 
 
