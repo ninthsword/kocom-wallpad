@@ -312,7 +312,9 @@ async def _settle(hass: HomeAssistant) -> None:
 
 
 @pytest.mark.asyncio
-async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselection(hass: HomeAssistant) -> None:
+async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselection(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
     host = "wallpad.invalid"
     master, relay = "switch.synthetic_fire_breaker", "switch.synthetic_induction_cut"
     virtual_keys = ("virtual_gasvalve_master", "virtual_gasvalve_cut_relay", "virtual_gasvalve_cut_on")
@@ -345,6 +347,7 @@ async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselectio
             parent = by_identifier[(DOMAIN, host)]
             virtual = by_identifier[(DOMAIN, f"virtual_gasvalve:{host}")]
             assert virtual.name == "가스밸브 가상 단말기" and virtual.via_device_id == parent.id
+            assert "deprecated as device infos" not in caplog.text
             registry = er.async_get(hass)
             entity_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"virtual_gasvalve:{host}")
             assert entity_id is not None

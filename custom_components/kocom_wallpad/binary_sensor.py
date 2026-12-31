@@ -91,15 +91,13 @@ class KocomVirtualGasValve(BinarySensorEntity):
         self._valve = valve
         identity = f"{VIRTUAL_GASVALVE}:{gateway.host}"
         self._attr_unique_id = identity
-        info = DeviceInfo(
+        self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, identity)},
             manufacturer="KOCOM",
             model="가스밸브 가상 단말기",
             name="가스밸브 가상 단말기",
+            via_device_id=gateway.device_registry_id,
         )
-        if gateway.device_registry_id is not None:
-            info["via_device_id"] = gateway.device_registry_id
-        self._attr_device_info = info
         self._refresh()
 
     @callback
