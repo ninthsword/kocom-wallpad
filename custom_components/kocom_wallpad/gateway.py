@@ -53,6 +53,7 @@ from .const import (
     DeviceType,
     SubType,
     connected_devices,
+    elevator_line,
     thermostat_waits,
 )
 from .controller import (
@@ -303,6 +304,7 @@ class KocomGateway:
         self.port = port
         self.ack_wait, self.report_wait, _ = thermostat_waits(getattr(entry, "data", None))
         self._connected_devices = frozenset(connected_devices(getattr(entry, "data", None)))
+        self.elevator_line = elevator_line(getattr(entry, "data", None))
         self.conn = AsyncConnection(host=host, port=port)
         self.controller = KocomController(self)
         self.registry = EntityRegistry()
@@ -1538,6 +1540,16 @@ class KocomGateway:
                 await self._async_put_entity_dispatch_packet(entity.entity_id)
         finally:
             self._restore_mode = False
+
+        if self.elevator_line != "auto" and self._is_device_selected(DeviceType.ELEVATOR):
+            for subtype, platform in (
+                (SubType.NONE, Platform.SWITCH),
+                (SubType.DIRECTION, Platform.SENSOR),
+                (SubType.FLOOR, Platform.SENSOR),
+            ):
+                key = DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype)
+                if self.registry.get(key) is None:
+                    self.registry.upsert(DeviceState(key, platform, {}, None))
 
     @staticmethod
     def _bootstrap_key_from_entity_entry(entity: object) -> DeviceKey | None:

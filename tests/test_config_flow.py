@@ -66,6 +66,8 @@ def _run_real_ha_tests():
     ]
     virtual_fields = [CONF_VIRTUAL_GASVALVE_MASTER, CONF_VIRTUAL_GASVALVE_CUT_RELAY, CONF_VIRTUAL_GASVALVE_CUT_ON]
     connected_key = "connected_devices"
+    line_key = "elevator_line"
+    line_labels = {"auto": "자동", "wallpad": "월패드", "panel": "현관 패널"}
     device_labels = {
         "light": "조명", "outlet": "콘센트", "thermostat": "난방", "airconditioner": "에어컨",
         "ventilation": "환기", "gasvalve": "가스밸브", "virtual_gasvalve": "가스밸브 가상 단말기",
@@ -76,6 +78,10 @@ def _run_real_ha_tests():
     device_kinds = [kind for kind in device_options if kind != "virtual_gasvalve"]
 
     def assert_device_selector(test, schema):
+        line_selector = schema.schema[line_key]
+        test.assertEqual(list(line_labels), line_selector.config["options"])
+        test.assertFalse(line_selector.config.get("multiple", False))
+        test.assertEqual(line_key, line_selector.config["translation_key"])
         selector = schema.schema[connected_key]
         test.assertEqual(
             (device_options, True, "list", connected_key),
@@ -117,15 +123,27 @@ def _run_real_ha_tests():
             schema = result.get("data_schema")
             assert schema is not None
             self.assertEqual(
-                ["host", "port", connected_key, CONF_CUTOFF_RELEASE_AFTER_LIGHT, *boiler_fields, *virtual_fields],
+                ["host", "port", connected_key, CONF_CUTOFF_RELEASE_AFTER_LIGHT, line_key, *boiler_fields, *virtual_fields],
                 list(map(str, schema.schema)),
             )
             assert_device_selector(self, schema)
             self.assertEqual(
                 {"host": "wallpad.example", "port": 8899, "cutoff_release_after_light": False,
-                 connected_key: device_kinds, CONF_VIRTUAL_GASVALVE_CUT_ON: True},
+                 connected_key: device_kinds, line_key: "auto", CONF_VIRTUAL_GASVALVE_CUT_ON: True},
                 schema({"host": "wallpad.example"}),
             )
+
+        async def test_initial_elevator_line(self):
+            payload = {"host": "wallpad.example", "port": 8899}
+            for invalid in ("other", None, ["panel"]):
+                result = await self.flow.async_step_user({**payload, line_key: invalid})
+                self.assertEqual({line_key: "invalid_elevator_line"}, result.get("errors"))
+            self.unique_id.assert_not_awaited()
+            for line in line_labels:
+                result = await self.flow.async_step_user({**payload, line_key: line})
+                data = result.get("data")
+                assert data is not None
+                self.assertEqual(line, data[line_key])
 
         async def test_boiler_setup_validates_selection_and_saves_optional_sources(self):
             initial = {"host": "wallpad.example", "port": 8899, CONF_BOILER_TARGET_HOLD: True}
@@ -229,7 +247,7 @@ def _run_real_ha_tests():
                         for key in schema.schema
                     }
                     self.assertEqual({
-                        "host": host, "port": port, "cutoff_release_after_light": None, connected_key: None,
+                        "host": host, "port": port, "cutoff_release_after_light": None, connected_key: None, line_key: None,
                         **dict.fromkeys(boiler_fields), **dict.fromkeys(virtual_fields),
                     }, suggested)
 
@@ -293,6 +311,9 @@ def _run_real_ha_tests():
                     field = config["step"][step]
                     self.assertEqual("연결된 장치", field["data"][connected_key])
                     self.assertIn("디밍 조명과 일괄소등", field["data_description"][connected_key])
+                    self.assertEqual("엘리베이터 통신 방식", field["data"][line_key])
+                self.assertEqual(line_labels, translation["selector"][line_key]["options"])
+                self.assertIn("엘리베이터 통신 방식", config["error"]["invalid_elevator_line"])
                 self.assertEqual(device_labels, translation["selector"][connected_key]["options"])
                 reconfigure = config["step"]["reconfigure"]
                 self.assertEqual("단말기 확인 응답 대기", reconfigure["data"][CONF_ACK_WAIT])
@@ -351,13 +372,13 @@ def _run_real_ha_tests():
             schema = form.get("data_schema")
             assert schema is not None
             self.assertEqual(
-                [connected_key, self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, *boiler_fields, *virtual_fields],
+                [connected_key, self.key, CONF_ACK_WAIT, CONF_REPORT_WAIT, line_key, *boiler_fields, *virtual_fields],
                 list(map(str, schema.schema)),
             )
             assert_device_selector(self, schema)
             self.assertEqual(
                 {connected_key: device_kinds if devices is None else devices,
-                 self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report,
+                 line_key: "auto", self.key: cutoff, CONF_ACK_WAIT: ack, CONF_REPORT_WAIT: report,
                  CONF_BOILER_TARGET_HOLD: False, CONF_BOILER_HEATING_STATE: "heating",
                  CONF_VIRTUAL_GASVALVE_CUT_ON: True},
                 {str(key): key.description["suggested_value"] for key in schema.schema if key.description},
@@ -375,6 +396,9 @@ def _run_real_ha_tests():
             form = await self.manager.flow.async_init(DOMAIN, context=ConfigFlowContext(source="user"))
             payload = {"host": "another-wallpad.example", "port": 8899}
             with patch.object(kocom_wallpad, "async_setup_entry", new=AsyncMock(return_value=True)) as setup:
+                with self.assertRaises(InvalidData) as rejected:
+                    await self.submit(form, {**payload, line_key: "other"})
+                self.assertIn(line_key, f"{rejected.exception} {rejected.exception.__context__}")
                 with self.assertRaises(InvalidData):
                     await self.submit(form, {**payload, connected_key: ["unknown"]})
                 form = await self.submit(form, {**payload, connected_key: []})
@@ -391,6 +415,48 @@ def _run_real_ha_tests():
                 created = result.get("result")
                 assert isinstance(created, ConfigEntry)
                 self.assertEqual(["light", "motion"], created.data[connected_key])
+                self.assertEqual("auto", created.data[line_key])
+
+        async def test_elevator_only_edit_preserves_legacy_data(self):
+            original = {"host": "WallPad.Example ", "port": 8899}
+            self.manager.async_update_entry(self.entry, data=original)
+            self.reload.reset_mock()
+            form = await self.open_reconfigure()
+            with patch.object(self.manager, "async_update_entry", wraps=self.manager.async_update_entry) as update:
+                with self.assertRaises(InvalidData) as rejected:
+                    await self.submit(form, {line_key: "other"})
+                self.assertIn(line_key, f"{rejected.exception} {rejected.exception.__context__}")
+                result = await self.flow.async_step_reconfigure({line_key: "other"})
+                self.assertEqual({line_key: "invalid_elevator_line"}, result.get("errors"))
+                await self.submit(form, {line_key: "auto"})
+                update.assert_not_called()
+            self.reload.assert_not_called()
+            self.assertEqual(original, self.entry.data)
+            for line in ("wallpad", "panel", "auto"):
+                await self.submit(await self.open_reconfigure(), {line_key: line})
+                self.assertEqual({**original, line_key: line}, self.entry.data)
+                self.reload.assert_called_once_with(self.entry.entry_id)
+                self.reload.reset_mock()
+                with patch.object(self.manager, "async_update_entry", wraps=self.manager.async_update_entry) as update:
+                    for submission in ({}, {line_key: line}):
+                        form = await self.open_reconfigure()
+                        schema = form.get("data_schema")
+                        assert schema is not None
+                        field = next(key for key in schema.schema if str(key) == line_key)
+                        self.assertEqual(line, field.description["suggested_value"])
+                        await self.submit(form, submission)
+                    update.assert_not_called()
+                self.reload.assert_not_called()
+
+        async def test_malformed_elevator_line_is_repaired_on_submit(self):
+            for stored in ("other", None, ["panel"]):
+                self.manager.async_update_entry(self.entry, data={**self.entry.data, line_key: stored})
+                self.reload.reset_mock()
+                form = await self.open_reconfigure()
+                self.assert_form(form, False, 1.0, 5.0)
+                await self.submit(form, {})
+                self.assertEqual("auto", self.entry.data[line_key])
+                self.reload.assert_called_once_with(self.entry.entry_id)
 
         async def test_managed_device_reconfigure_rejects_empty_and_only_writes_changes(self):
             original = dict(self.entry.data)

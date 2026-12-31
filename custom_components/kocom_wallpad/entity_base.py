@@ -93,6 +93,8 @@ class KocomBaseEntity(RestoreEntity):
             self._device = dev
             self.update_from_state()
         self._unsubs.append(async_dispatcher_connect(self.hass, sig, _handle_update))
+        # A report can arrive after platform construction but before subscription.
+        self._device = self.gateway.registry.get(self._device.key) or self._device
 
     async def async_will_remove_from_hass(self) -> None:
         for unsub in self._unsubs:

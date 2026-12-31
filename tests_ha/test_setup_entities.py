@@ -622,6 +622,160 @@ def elevator_states(hass, ids):
     return [state.state for state in states if state is not None]
 
 
+def elevator_rows(hass, entry):
+    return {
+        row.unique_id: row for row in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if row.unique_id.startswith("9-")
+    }
+
+
+def fixed_elevator_ids(hass, entry):
+    rows = elevator_rows(hass, entry)
+    subtypes = (SubType.NONE, SubType.DIRECTION, SubType.FLOOR)
+    expected = {subtype: f"9-0_0-{subtype.value}:wallpad.invalid" for subtype in subtypes}
+    assert set(rows) == set(expected.values())
+    return {subtype: rows[uid].entity_id for subtype, uid in expected.items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("line", "request_frame", "response", "states"), [
+    ("wallpad", ELEVATOR_REQUEST, ELEVATOR_ARRIVAL, ["off", "arrival", "12"]),
+    ("panel", PANEL_ELEVATOR_CALL, PANEL_ELEVATOR_ACK, ["on", "called", "unknown"]),
+])
+async def test_fixed_elevator_calls_before_any_report(hass, line, request_frame, response, states):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, "elevator_line": line})
+    entry.add_to_hass(hass)
+    sent = []
+    opened, closed, connected, idle, recv, send = _virtual_connection_patches(sent)
+    with opened, closed, connected, idle, recv, send:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        ids = fixed_elevator_ids(hass, entry)
+        assert elevator_states(hass, ids) == ["unknown"] * 3
+        assert sent == []
+
+        async def reply(_connection, data):
+            sent.append(data)
+            hass.data[DOMAIN][entry.entry_id].controller.feed(response)
+            return len(data)
+
+        with patch.object(AsyncConnection, "send", reply):
+            await elevator_service(hass, ids, "turn_on")
+        assert sent == [request_frame]
+        assert elevator_states(hass, ids) == states
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [
+    {}, {"elevator_line": "auto"}, {"elevator_line": "other"}, {"elevator_line": ["panel"]},
+    {"elevator_line": "wallpad", "connected_devices": ["light"]},
+])
+async def test_no_proactive_elevator_without_selected_fixed_line(hass, settings):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, **settings})
+    entry.add_to_hass(hass)
+    sent = []
+    opened, closed, connected, idle, recv, send = _virtual_connection_patches(sent)
+    with opened, closed, connected, idle, recv, send:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        assert elevator_rows(hass, entry) == {}
+        assert sent == []
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_fixed_elevator_fills_only_missing_states_after_restore(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, "elevator_line": "wallpad"})
+    entry.add_to_hass(hass)
+    row = er.async_get(hass).async_get_or_create("switch", DOMAIN, "9-0_0-0:wallpad.invalid", config_entry=entry)
+    mock_restore_cache_with_extra_data(hass, [(State(row.entity_id, "unknown"), {"packet": PANEL_ELEVATOR_ACK.hex()})])
+    sent = []
+    opened, closed, connected, idle, recv, send = _virtual_connection_patches(sent)
+    with opened, closed, connected, idle, recv, send:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        ids = fixed_elevator_ids(hass, entry)
+        assert ids[SubType.NONE] == row.entity_id
+        assert elevator_states(hass, ids) == ["unknown"] * 3
+        gateway = hass.data[DOMAIN][entry.entry_id]
+        for subtype in (SubType.NONE, SubType.DIRECTION):
+            assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype))._packet == PANEL_ELEVATOR_ACK
+        assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.FLOOR)).state is None
+        assert sent == []
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timing", ["before_platforms", "before_subscription", "after_setup"])
+async def test_fixed_elevator_first_report_is_shown_and_saved(hass, timing):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, "elevator_line": "panel"})
+    entry.add_to_hass(hass)
+    sent = []
+    opened, closed, connected, idle, recv, send = _virtual_connection_patches(sent)
+    start = KocomGateway.async_start
+    subscribe = KocomSwitch.async_added_to_hass
+
+    async def start_gateway(gateway):
+        await start(gateway)
+        if timing == "before_platforms":
+            gateway.controller.feed(ELEVATOR_ARRIVAL)
+
+    async def subscribe_switch(entity):
+        if timing == "before_subscription":
+            assert entity._device.state is None
+            entity.gateway.controller.feed(ELEVATOR_ARRIVAL)
+        await subscribe(entity)
+
+    with opened, closed, connected, idle, recv, send:
+        with (
+            patch.object(KocomGateway, "async_start", start_gateway),
+            patch.object(KocomSwitch, "async_added_to_hass", subscribe_switch),
+        ):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            await _settle(hass)
+        ids = fixed_elevator_ids(hass, entry)
+        if timing == "after_setup":
+            hass.data[DOMAIN][entry.entry_id].controller.feed(ELEVATOR_ARRIVAL)
+            await _settle(hass)
+        assert elevator_states(hass, ids) == ["off", "arrival", "12"]
+        packets = {
+            entity.entity_id: entity.extra_restore_state_data.as_dict()["packet"]
+            for platform in ep.async_get_platforms(hass, DOMAIN)
+            for entity in platform.entities.values()
+            if isinstance(entity, (KocomSwitch, KocomSensor)) and entity.entity_id in ids.values()
+        }
+        assert packets == dict.fromkeys(ids.values(), ELEVATOR_ARRIVAL.hex())
+        assert sent == []
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_packetless_elevator_reload_keeps_registry_rows(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, "elevator_line": "panel"})
+    entry.add_to_hass(hass)
+    sent = []
+    opened, closed, connected, idle, recv, send = _virtual_connection_patches(sent)
+    with opened, closed, connected, idle, recv, send:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        ids = fixed_elevator_ids(hass, entry)
+        rows = {uid: row.id for uid, row in elevator_rows(hass, entry).items()}
+        for settings in ({}, {"elevator_line": "auto"}, {"elevator_line": "panel", "connected_devices": ["light"]}):
+            hass.config_entries.async_update_entry(entry, data={**entry.data, **settings})
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await _settle(hass)
+            assert rows == {uid: row.id for uid, row in elevator_rows(hass, entry).items()}
+            if not settings:
+                assert elevator_states(hass, ids) == ["unknown"] * 3
+            else:
+                gateway = hass.data[DOMAIN][entry.entry_id]
+                for subtype in ids:
+                    assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype)) is None
+        assert sent == []
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 @pytest.mark.asyncio
 async def test_restored_elevator_first_call_reaches_real_switch_service(hass):
     async with restored_elevator(hass) as (gateway, ids, sent, _response, _connected):

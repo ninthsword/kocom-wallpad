@@ -3894,6 +3894,25 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             controller.feed(frame)
             self.assertEqual(expected, controller.generate_command(self.key, "turn_on")[0], frame.hex())
 
+    async def test_elevator_line_controls_call_and_confirmation_only(self):
+        controller = self.gateway.controller
+        panel_arrival = self.panel_report(3, 8)
+        for line, received, panel in (
+            ("wallpad", panel_arrival, False),
+            ("panel", self.arrival, True),
+            ("auto", panel_arrival, True),
+            ("auto", self.arrival, False),
+        ):
+            with self.subTest(line=line, panel=panel):
+                self.gateway.elevator_line = line
+                controller.feed(received)
+                self.assert_panel(False, "arrival", "8" if received == panel_arrival else "12")
+                packet, confirm, _ = controller.generate_command(self.key, "turn_on")
+                self.assertEqual(self.panel_call if panel else self.request, packet)
+                for frame, accepted in ((self.panel_ack, panel), (self.arrival, not panel)):
+                    controller.feed(frame)
+                    self.assertEqual(accepted, confirm(self.device(self.gateway, self.key)))
+
     async def test_panel_state_of_another_room_keeps_the_wallpad_call(self):
         controller = self.gateway.controller
         key = DeviceKey(DeviceType.ELEVATOR, 1, 0, SubType.NONE)

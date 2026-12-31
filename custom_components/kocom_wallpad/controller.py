@@ -976,7 +976,10 @@ class KocomController:
 
     def _uses_panel_call(self, key: DeviceKey) -> bool:
         # Only room 0 has a known panel call.
-        return key.room_index == 0 and 0 in self._panel_elevators
+        if key.room_index != 0:
+            return False
+        line = getattr(self.gateway, "elevator_line", "auto")
+        return line == "panel" or (line == "auto" and 0 in self._panel_elevators)
 
     def _expect_for_elevator(self, key: DeviceKey, action: str) -> tuple[Predicate, float]:
         if action != "turn_on":

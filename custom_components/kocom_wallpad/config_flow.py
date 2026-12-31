@@ -29,6 +29,7 @@ from .const import (
     CONF_BOILER_TARGET_HOLD,
     CONF_CONNECTED_DEVICES,
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
+    CONF_ELEVATOR_LINE,
     CONF_REPORT_WAIT,
     CONF_VIRTUAL_GASVALVE_CUT_ON,
     CONF_VIRTUAL_GASVALVE_CUT_RELAY,
@@ -37,10 +38,12 @@ from .const import (
     CONNECTED_DEVICE_OPTIONS,
     DEFAULT_TCP_PORT,
     DOMAIN,
+    ELEVATOR_LINES,
     REPORT_WAIT_RANGE,
     VIRTUAL_GASVALVE,
     VIRTUAL_GASVALVE_FIELDS,
     connected_devices,
+    elevator_line,
     normalize_connected_devices,
     thermostat_wait_value,
     thermostat_waits,
@@ -52,6 +55,11 @@ _CONNECTED_DEVICES_SELECTOR = SelectSelector(SelectSelectorConfig(
     multiple=True,
     mode=SelectSelectorMode.LIST,
     translation_key=CONF_CONNECTED_DEVICES,
+))
+
+_ELEVATOR_LINE_SELECTOR = SelectSelector(SelectSelectorConfig(
+    options=list(ELEVATOR_LINES),
+    translation_key=CONF_ELEVATOR_LINE,
 ))
 
 _BOILER_FIELDS = (
@@ -144,6 +152,9 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             if not devices:
                 errors[CONF_CONNECTED_DEVICES] = "no_connected_devices"
 
+            if user_input.get(CONF_ELEVATOR_LINE, "auto") not in ELEVATOR_LINES:
+                errors[CONF_ELEVATOR_LINE] = "invalid_elevator_line"
+
             # Preserve serial paths and existing host/unique ID spelling.
             if host.startswith("/"):
                 port = None
@@ -163,6 +174,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_PORT: port,
                         CONF_CONNECTED_DEVICES: devices,
                         CONF_CUTOFF_RELEASE_AFTER_LIGHT: cutoff_release,
+                        **({CONF_ELEVATOR_LINE: user_input[CONF_ELEVATOR_LINE]} if CONF_ELEVATOR_LINE in user_input else {}),
                         **(boiler if CONF_BOILER_TARGET_HOLD in user_input else {}),
                         **virtual,
                     }
@@ -174,6 +186,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             vol.Required(CONF_PORT, default=DEFAULT_TCP_PORT): int,
             vol.Required(CONF_CONNECTED_DEVICES, default=list(CONNECTED_DEVICE_KINDS)): _CONNECTED_DEVICES_SELECTOR,
             vol.Required(CONF_CUTOFF_RELEASE_AFTER_LIGHT, default=False): bool,
+            vol.Optional(CONF_ELEVATOR_LINE, default="auto"): _ELEVATOR_LINE_SELECTOR,
             **_BOILER_FORM,
             **_VIRTUAL_GASVALVE_FORM,
             vol.Optional(CONF_VIRTUAL_GASVALVE_CUT_ON, default=True): bool,
@@ -226,7 +239,9 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
         virtual_suggestions[CONF_VIRTUAL_GASVALVE_CUT_ON] = (
             stored_cut_on if type(stored_cut_on) is bool else True
         )
+        line = elevator_line(entry.data)
         values = {
+            CONF_ELEVATOR_LINE: line,
             **current, **boiler_suggestions, **virtual_suggestions,
             CONF_BOILER_TARGET_HOLD: current_boiler_enabled,
         }
@@ -248,6 +263,8 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                 values[CONF_VIRTUAL_GASVALVE_CUT_ON] = stored_cut_on
         errors: dict[str, str] = {}
         if user_input is not None:
+            if values[CONF_ELEVATOR_LINE] not in ELEVATOR_LINES:
+                errors[CONF_ELEVATOR_LINE] = "invalid_elevator_line"
             devices = normalize_connected_devices(values[CONF_CONNECTED_DEVICES])
             cutoff_release = values[CONF_CUTOFF_RELEASE_AFTER_LIGHT]
             ack = thermostat_wait_value(values[CONF_ACK_WAIT], ACK_WAIT_RANGE)
@@ -278,9 +295,13 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_REPORT_WAIT: report,
                 }
                 if not malformed and not boiler_changed and not virtual_changed and updates == current:
-                    return self.async_abort(reason="reconfigure_successful")
-                if devices == selected and CONF_CONNECTED_DEVICES not in malformed:
+                    updates.clear()
+                elif devices == selected and CONF_CONNECTED_DEVICES not in malformed:
                     updates.pop(CONF_CONNECTED_DEVICES)
+                if values[CONF_ELEVATOR_LINE] != entry.data.get(CONF_ELEVATOR_LINE, "auto"):
+                    updates[CONF_ELEVATOR_LINE] = values[CONF_ELEVATOR_LINE]
+                if not updates:
+                    return self.async_abort(reason="reconfigure_successful")
                 if boiler_changed or boiler_errors:
                     updates.update(boiler)
                 if virtual_changed:
@@ -317,6 +338,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             vol.Optional(CONF_REPORT_WAIT): NumberSelector(NumberSelectorConfig(
                 mode=NumberSelectorMode.BOX, step=0.5, unit_of_measurement="s",
             )),
+            vol.Optional(CONF_ELEVATOR_LINE): _ELEVATOR_LINE_SELECTOR,
             **_BOILER_FORM,
             **_VIRTUAL_GASVALVE_FORM,
             vol.Optional(CONF_VIRTUAL_GASVALVE_CUT_ON): bool,
