@@ -31,6 +31,7 @@ CONF_CONNECTED_DEVICES = "connected_devices"
 CONF_CONVERTERS = "converters"
 CONF_WALLPAD_ID = "wallpad_id"
 CONF_CONVERTER_ID = "id"
+CONF_DISABLED = "disabled"
 CONF_ELEVATOR_LINE = "elevator_line"
 ELEVATOR_LINES = ("auto", "wallpad", "panel")
 CONF_ACK_WAIT = "ack_wait"
@@ -134,6 +135,11 @@ CONNECTED_DEVICE_OPTIONS = tuple(
     option for kind in CONNECTED_DEVICE_KINDS
     for option in ((kind, VIRTUAL_GASVALVE) if kind == "gasvalve" else (kind,))
 )
+
+
+def is_converter_disabled(data: object) -> bool:
+    """Only an explicit boolean disables a converter."""
+    return isinstance(data, Mapping) and data.get(CONF_DISABLED) is True
 
 
 def converters(data: Mapping[str, Any]) -> list[Mapping[str, Any]]:

@@ -16,6 +16,7 @@ from homeassistant.config_entries import (
     ConfigSubentry,
 )
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -26,6 +27,7 @@ from custom_components.kocom_wallpad import running_converters
 from custom_components.kocom_wallpad.climate import KocomClimate
 from custom_components.kocom_wallpad.const import (
     DOMAIN,
+    PLATFORMS,
     DeviceType,
     SubType,
     converters,
@@ -766,12 +768,14 @@ async def test_stored_packet_restores_no_device_of_another_or_a_deleted_converte
     ])
     await _setup(hass, entry)
     main = _running(hass, entry)[MAIN]
-    assert main.registry.get(LIGHT) is not None and main.registry.get(unseen) is not None
+    assert main.registry.get(LIGHT) is not None and main.registry.get(unseen) is None
     assert main.registry.get(theirs) is None and theirs.key not in running_converters(hass, entry).entities
     if delete:
         assert er.async_get(hass).async_get(lights[1]) is None and not main.is_known(theirs)
     else:
         assert _carrier(hass, lights[1]) == first_id
+    await _feed(hass, main, _packet("30bc0001000e0100ffffff0000000000"))
+    assert main.registry.get(unseen) is not None
 
 
 @pytest.mark.asyncio
@@ -1351,7 +1355,7 @@ async def test_deleted_converter_stops_though_the_unload_is_refused(hass, rig):
 
 
 @pytest.mark.asyncio
-async def test_converters_deleted_after_a_refused_unload_stop_at_once(hass, rig):
+async def test_converters_deleted_after_a_refused_unload_stop_at_once(hass, rig, caplog):
     entry = rig.entry
     await _two(hass, rig)
     await _add(hass, entry, SECOND)
@@ -1363,9 +1367,11 @@ async def test_converters_deleted_after_a_refused_unload_stop_at_once(hass, rig)
         assert not any(rig.stops[gateway] for gateway in running.values())
         for host in (FIRST, SECOND):
             key = _id(entry, host)
-            # Home Assistant refuses, and logs, every further reload of an entry in this state.
-            with patch.object(hass.config_entries, "async_reload", return_value=False):
-                await _edit(hass, entry, key, remove_converter=True)
+            with patch.object(hass.config_entries, "async_reload", wraps=hass.config_entries.async_reload) as reload:
+                result = await _submit(hass, entry, key, remove_converter=True)
+                assert result["reason"] == "reconfigure_restart_required"
+                reload.assert_not_called()
+            assert "OperationNotAllowed" not in caplog.text
             gateway = running[host]
             assert rig.stops[gateway] == 1 and not gateway.conn._is_connected() and not gateway.platform_unsubs
             assert gateway._task_reader is not None and gateway._task_reader.done()
@@ -1432,7 +1438,8 @@ class _Old:
 
     def area(self, name):
         if name is not None and name not in self.areas:
-            self.areas[name] = ar.async_get(self.hass).async_create(name).id
+            areas = ar.async_get(self.hass)
+            self.areas[name] = (areas.async_get_area_by_name(name) or areas.async_create(name)).id
         return self.areas.get(name)
 
     def device(self, identifier, line=None, area=None, name=None):
@@ -1561,7 +1568,7 @@ async def test_elevator_line_becomes_a_converter(hass, rig):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("step", ["options", "rows", "device", "area", "store", "line", "title"])
+@pytest.mark.parametrize("step", ["options", "rows", "device", "area", "store", "line", "remove_device"])
 async def test_interrupted_conversion_is_completed_by_the_next_start(hass, rig, step):
     await hass.config_entries.async_remove(rig.entry.entry_id)
     manager = hass.config_entries
@@ -1572,36 +1579,44 @@ async def test_interrupted_conversion_is_completed_by_the_next_start(hass, rig, 
         "options": (entities, "async_update_entity_options"), "rows": (entities, "async_update_entity"),
         "device": (devices, "async_get_or_create"), "area": (devices, "async_update_device"),
         "store": (manager, "async_update_entry"), "line": (manager, "async_remove_subentry"),
-        "title": (devices, "async_remove_device"),
+        "remove_device": (devices, "async_remove_device"),
     }[step]
     original = getattr(target, name)
-    failures = 0
-    # Fail at the first call, then at the second, and so on until the conversion gets through.
-    for allowed in range(60):
-        calls = 0
+    calls = 0
+    fail_at = None
 
-        def failing(*args, limit=allowed, **kwargs):
-            nonlocal calls
+    def counted(*args, **kwargs):
+        nonlocal calls
+        if old.entry.minor_version < 2:
             calls += 1
-            if calls > limit:
+            if calls == fail_at:
                 raise RuntimeError("synthetic conversion failure")
-            return original(*args, **kwargs)
+        return original(*args, **kwargs)
 
-        with patch.object(target, name, side_effect=failing):
-            await old.start()
-        if old.entry.state is ConfigEntryState.LOADED:
-            break
-        old.entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
-        if old.entry.minor_version == 2:
-            # Converted; the failure was in the setup that follows.
-            break
-        failures += 1
-        assert entities.async_get(ids["room"]) is not None
-    assert failures
-    if old.entry.state is not ConfigEntryState.LOADED:
+    with patch.object(target, name, side_effect=counted):
         await old.start()
     assert old.entry.state is ConfigEntryState.LOADED
-    _assert_elevator_house(hass, old, ids, before)
+    total = calls
+    assert total > 0
+    for pos in range(total):
+        await manager.async_remove(old.entry.entry_id)
+        await hass.async_block_till_done()
+        entities.deleted_entities.clear()
+        devices._deleted_devices.clear()
+        old, ids = _elevator_house(hass)
+        before = _rows(hass, old.entry)
+        assert old.entry.minor_version == 1
+        assert all("converter" not in row.options.get(DOMAIN, {}) for row in _registry_rows(hass, old.entry))
+        calls, fail_at = 0, pos + 1
+        with patch.object(target, name, side_effect=counted):
+            await old.start()
+        assert calls >= fail_at and old.entry.minor_version == 1
+        assert old.entry.state is not ConfigEntryState.LOADED
+        assert entities.async_get(ids["room"]) is not None
+        old.entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+        await old.start()
+        assert old.entry.state is ConfigEntryState.LOADED
+        _assert_elevator_house(hass, old, ids, before)
 
 
 @pytest.mark.asyncio
@@ -2427,3 +2442,293 @@ def test_both_locale_files_have_the_same_keys():
         keys(json.loads((folder / name).read_text(encoding="utf-8"))) for name in ("en.json", "ko.json")
     )
     assert english == korean
+
+
+@pytest.mark.asyncio
+async def test_deleted_sibling_stays_deleted_on_second_restore(hass, rig):
+    entry = rig.entry
+    main, first = await _two(hass, rig)
+    theirs = DeviceKey(DeviceType.LIGHT, 1, 1, SubType.NONE)
+    await _feed(hass, main, REPORT)
+    await _feed(hass, first, _packet("30bc0001000e010000ff000000000000"))
+    stored = _state(hass, _entity(hass, entry, LIGHT))
+    other = _entity(hass, entry, theirs)
+    await _edit(hass, entry, _id(entry, FIRST), remove_converter=True)
+    assert er.async_get(hass).async_get(other) is None
+    packet = _packet("30bc0001000e0100ffff000000000000")
+    mock_restore_cache_with_extra_data(hass, [(stored, {"packet": packet.hex()})])
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    main = _running(hass, entry)[MAIN]
+    assert main.registry.get(LIGHT) is not None and main.registry.get(theirs) is None
+    assert er.async_get(hass).async_get(other) is None
+    await _feed(hass, main, packet)
+    assert main.registry.get(theirs) is not None and _entity(hass, entry, theirs) == other
+
+
+@pytest.mark.asyncio
+async def test_disabled_light_recreated_on_surviving_converter(hass, rig):
+    entry = rig.entry
+    _, first = await _two(hass, rig)
+    await _feed(hass, first, REPORT)
+    light = _entity(hass, entry, LIGHT)
+    entities = er.async_get(hass)
+    entities.async_update_entity(light, disabled_by=er.RegistryEntryDisabler.USER)
+    await _edit(hass, entry, _id(entry, FIRST), remove_converter=True)
+    assert entities.async_get(light) is None
+    await _feed(hass, _running(hass, entry)[MAIN], REPORT)
+    assert _row(hass, light).disabled and _carrier(hass, light) == MAIN
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _row(hass, light).disabled and _carrier(hass, light) == MAIN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minor", [1, 2])
+async def test_group_identifier_collision(hass, rig, minor):
+    host = "KOCOM LIGHT"
+    data = {"host": host, "port": 8899}
+    if minor == 2:
+        data.update(id=host, wallpad_id=host)
+    entry = MockConfigEntry(domain=DOMAIN, title=host, unique_id=host, data=data, minor_version=minor)
+    entry.add_to_hass(hass)
+    shared = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, host)}, name=WALLPAD,
+    )
+    light, status = [
+        er.async_get(hass).async_get_or_create(
+            domain, DOMAIN, f"{prefix}:{host}", config_entry=entry, device_id=shared.id,
+        ).entity_id
+        for domain, prefix in (("light", LIGHT.unique_id), ("binary_sensor", "connectivity"))
+    ]
+    await _setup(hass, entry)
+    for _ in range(2):
+        parent = _device(hass, _row(hass, status).device_id)
+        group = _device(hass, _row(hass, light).device_id)
+        assert (DOMAIN, f"wallpad:{host}") in parent.identifiers and parent.via_device_id is None
+        assert (DOMAIN, host) in group.identifiers and group.name == "조명" and group.via_device_id == parent.id
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_legacy_cutoff_restore_with_converter_id(hass, rig):
+    entry = rig.entry
+    legacy = er.async_get(hass).async_get_or_create("light", DOMAIN, f"1-0_0-0:{MAIN}", config_entry=entry)
+    mock_restore_cache_with_extra_data(hass, [(State(legacy.entity_id, "on"), {"packet": CUTOFF.hex()})])
+    await _setup(hass, entry)
+    main = _running(hass, entry)[MAIN]
+    assert main.converter_id == MAIN
+    assert main.registry.get(DeviceKey(DeviceType.LIGHTCUTOFF, 255, 0, SubType.NONE)) is not None
+
+
+@pytest.mark.asyncio
+async def test_cutoff_release_enable_needs_successful_setup(hass, rig):
+    entry = rig.entry
+    await _setup(hass, entry)
+    with patch.object(hass.config_entries, "async_unload_platforms", return_value=False):
+        await _edit(hass, entry, MAIN, name="거실")
+    assert entry.state is ConfigEntryState.FAILED_UNLOAD
+    assert (await _submit(hass, entry, MAIN, **{RELEASE: True}))["reason"] == "reconfigure_restart_required"
+    for expected in ([1], [1, 255]):
+        main = _running(hass, entry)[MAIN]
+        await _feed(hass, main, REPORT, CUTOFF_RELEASED)
+        rig.writes.clear()
+        await hass.services.async_call("light", "turn_on", {"entity_id": _entity(hass, entry, LIGHT)}, blocking=True)
+        assert [packet[6] for packet in rig.writes[MAIN]] == expected
+        if entry.state is ConfigEntryState.FAILED_UNLOAD:
+            assert await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+            await running_converters(hass, entry).stop()
+            entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+            await _setup(hass, entry)
+
+
+@pytest.mark.asyncio
+async def test_disabled_converter_keeps_rows_until_live_takeover(hass, rig):
+    entry = rig.entry
+    _, first = await _two(hass, rig, elevator_line="panel")
+    second = _id(entry, FIRST)
+    await _feed(hass, first, REPORT)
+    light, call = (_entity(hass, entry, key) for key in (LIGHT, CALL))
+    await _edit(hass, entry, MAIN, elevator_line="wallpad")
+    rows = _rows(hass, entry)
+    devices = {device.id for device in _devices(hass, entry).values()}
+    status = rows[f"connectivity:{MAIN}"][1]
+    name = _state(hass, status).name
+    first = _running(hass, entry)[FIRST]
+    await _edit(hass, entry, second, disabled=True)
+    assert rig.stops[first] == 1 and set(_running(hass, entry)) == {MAIN}
+    assert _state(hass, status).name == name and _state(hass, status).state == "on"
+    assert _unprovided(hass, rows[f"connectivity:{second}"][1])
+    assert _rows(hass, entry) == rows and devices == {device.id for device in _devices(hass, entry).values()}
+    assert all(_carrier(hass, entity) == second and _unprovided(hass, entity) for entity in (light, call))
+    main = _running(hass, entry)[MAIN]
+    assert CALL.unique_id in main.disabled_devices and not main.carries(CALL)
+    await _feed(hass, main, ELEVATOR, REPORT)
+    assert all(_carrier(hass, entity) == MAIN for entity in (light, call))
+    assert CALL.unique_id not in main.disabled_devices
+    await _edit(hass, entry, second, disabled=False)
+    assert "disabled" not in converters(entry.data)[1]
+    assert _running(hass, entry)[FIRST].converter_id == second and _rows(hass, entry) == rows
+    assert _state(hass, rows[f"connectivity:{second}"][1]).state == "on"
+
+
+@pytest.mark.asyncio
+async def test_first_enabled_gateway_waits_for_open(hass, rig):
+    entry = rig.entry
+    await _two(hass, rig)
+    rig.started[FIRST].clear()
+    rig.pending[FIRST] = asyncio.Event()
+    with patch.object(hass.config_entries, "async_forward_entry_setups", new=AsyncMock()) as forward:
+        task = asyncio.create_task(_edit(hass, entry, MAIN, disabled=True))
+        try:
+            await asyncio.wait_for(rig.started[FIRST].wait(), 5)
+            first = _running(hass, entry)[FIRST]
+            assert first.index == 1 and first.peers == (first,) and first._opening is not None
+            forward.assert_not_called()
+        finally:
+            rig.pending[FIRST].set()
+            await task
+    assert set(_running(hass, entry)) == {FIRST}
+    assert MAIN not in running_converters(hass, entry).stats
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["disable", "delete", "shutdown"])
+async def test_single_stop_notifies_valve_except_at_shutdown(hass, rig, action):
+    entry = rig.entry
+    for switch in ("switch.first_breaker", "switch.first_cut"):
+        hass.states.async_set(switch, "on")
+    main, first = await _two(hass, rig, **_valve("first"))
+    key = _id(entry, FIRST)
+    valve = _rows(hass, entry)[f"virtual_gasvalve:{key}"][1]
+    initial = _state(hass, valve)
+    assert initial.state != "unavailable"
+    if action == "shutdown":
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+        assert rig.stops[first] == 1 and _state(hass, valve) is initial
+        return
+    with patch.object(hass.config_entries, "async_unload_platforms", return_value=False):
+        await _edit(hass, entry, MAIN, name="거실")
+    assert entry.state is ConfigEntryState.FAILED_UNLOAD
+    values = {"disabled": True} if action == "disable" else {"remove_converter": True}
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule:
+        assert (await _submit(hass, entry, key, **values))["reason"] == "reconfigure_restart_required"
+        assert rig.stops[first] == 1 and not rig.stops[main] and not first.conn._is_connected()
+        assert key not in running_converters(hass, entry).stats
+        stopped = _state(hass, valve)
+        assert stopped.state == "unavailable"
+        hass.states.async_set("switch.first_cut", "off")
+        await hass.async_block_till_done()
+        assert _state(hass, valve) is stopped
+        if action == "disable":
+            assert (await _submit(hass, entry, key, disabled=False))["reason"] == "reconfigure_restart_required"
+            assert "disabled" not in converters(entry.data)[1] and set(_running(hass, entry)) == {MAIN}
+        schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_disable_reserves_both_addresses_and_preserves_changes_during_stop(hass, rig):
+    entry = rig.entry
+    await _two(hass, rig)
+    key = _id(entry, FIRST)
+    flow = hass.config_entries.flow
+    forms = [await _choose(hass, entry, choice) for choice in (key, MAIN, "add", "add", "add")]
+    closing, finish = asyncio.Event(), asyncio.Event()
+    close = AsyncConnection.close
+
+    async def held(connection):
+        if connection.host == FIRST:
+            closing.set()
+            await finish.wait()
+        await close(connection)
+
+    with patch.object(AsyncConnection, "close", held), patch.object(hass.config_entries, "async_schedule_reload"):
+        task = asyncio.create_task(flow.async_configure(forms[0]["flow_id"], {"disabled": True, "host": SECOND}))
+        try:
+            await asyncio.wait_for(closing.wait(), 5)
+            assert converters(entry.data)[1]["disabled"] is True
+            await flow.async_configure(forms[1]["flow_id"], {"name": "거실"})
+            for form, host in zip(forms[2:], (FIRST, SECOND, "third.invalid"), strict=True):
+                result = await flow.async_configure(form["flow_id"], {"name": "셋째", "host": host})
+                assert result["reason"] == ("reconfigure_successful" if host == "third.invalid" else "already_configured")
+        finally:
+            finish.set()
+            assert (await task)["reason"] == "reconfigure_successful"
+    main, disabled, third = converters(entry.data)
+    assert main["name"] == "거실" and third["host"] == "third.invalid"
+    assert disabled["host"] == SECOND and disabled["id"] == key and disabled["disabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_merge_keeps_disabled_converter(hass, rig):
+    entry = rig.entry
+    source = _separate(hass)
+    await _setup(hass, entry)
+    await _add(hass, source, SECOND)
+    await _edit(hass, source, FIRST, disabled=True)
+    assert (await _merge(hass, entry, source))["reason"] == "merged"
+    assert converters(entry.data)[1]["disabled"] is True and _id(entry, FIRST) == FIRST
+    assert set(_running(hass, entry)) == {MAIN, SECOND}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multiple", [False, True])
+async def test_no_enabled_converter_fails_closed_and_can_be_repaired(hass, rig, caplog, multiple):
+    entry = rig.entry
+    data = {**entry.data, "wallpad_id": MAIN, "id": MAIN, "disabled": True}
+    if multiple:
+        data["converters"] = [{"id": FIRST, "host": FIRST, "port": 8899, "disabled": True}]
+    hass.config_entries.async_update_entry(entry, minor_version=2, data=data)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert "활성화된 변환기가 없습니다" in caplog.text and not rig.started
+    assert not _running(hass, entry) and running_converters(hass, entry).stop_listener is None
+    form = await _choose(hass, entry, MAIN)
+    field = next(k for k in form["data_schema"].schema if str(k) == "disabled")
+    assert field.description["suggested_value"] is False
+    for values in ({"disabled": True}, {"name": "거실"}):
+        assert (await _submit(hass, entry, MAIN, **values))["errors"] == {"disabled": "last_enabled_converter"}
+    if multiple:
+        assert (await _submit(hass, entry, MAIN, remove_converter=True))["reason"] == "last_enabled_converter"
+    await _edit(hass, entry, MAIN, disabled=False)
+    assert set(_running(hass, entry)) == {MAIN}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim", [True, False])
+async def test_disable_rechecks_storage_after_waiting_for_lock(hass, rig, claim):
+    entry = rig.entry
+    _, first = await _two(hass, rig)
+    key = _id(entry, FIRST)
+    form = await _choose(hass, entry, key)
+    with patch.object(hass.config_entries, "async_schedule_reload"):
+        async with running_converters(hass, entry).lock:
+            task = asyncio.create_task(hass.config_entries.flow.async_configure(
+                form["flow_id"], {"disabled": True, "host": SECOND},
+            ))
+            await asyncio.sleep(0)
+            assert not task.done()
+            await _edit(hass, entry, MAIN, name="거실")
+            added = await _add(hass, entry, SECOND if claim else "third.invalid")
+        result = await task
+    main, edited, third = converters(entry.data)
+    assert main["name"] == "거실" and third["id"] == added
+    if claim:
+        assert result["reason"] == "already_configured" and not rig.stops[first]
+        assert edited["host"] == FIRST and "disabled" not in edited
+    else:
+        assert result["reason"] == "reconfigure_successful" and rig.stops[first] == 1
+        assert edited["host"] == SECOND and edited["disabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_deselected_kind_skips_disabled_fallback(hass, rig):
+    entry = rig.entry
+    await _two(hass, rig)
+    second = await _add(hass, entry, SECOND)
+    await _feed(hass, _running(hass, entry)[MAIN], REPORT)
+    light = _entity(hass, entry, LIGHT)
+    await _edit(hass, entry, _id(entry, FIRST), disabled=True)
+    await _edit(hass, entry, MAIN, connected_devices=["thermostat"])
+    assert _carrier(hass, light) == second

@@ -99,6 +99,7 @@ class VirtualGasValve:
         self.hass: HomeAssistant = gateway.hass
         self.settings = settings
         self.active = False
+        self._stopped: bool = False
         # The latest wallpad request's instance byte; 00 before any request.
         self.instance = 0x00
         self._notified: bool | None = None
@@ -110,12 +111,15 @@ class VirtualGasValve:
 
     @property
     def state(self) -> bool | None:
+        if self._stopped:
+            return None
         states = self.hass.states
         return valve_state(
             states.get(self.settings.master), states.get(self.settings.cut_relay), self.settings.cut_on
         )
 
     def start(self) -> None:
+        self._stopped = False
         self.active = True
         self._notified = self.state
         self._unsubscribe = async_track_state_change_event(
@@ -127,6 +131,7 @@ class VirtualGasValve:
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
+        self._stopped = True
         tasks = tuple(self._tasks)
         for task in tasks:
             task.cancel()
@@ -154,9 +159,13 @@ class VirtualGasValve:
         if state is None:
             # The first known state after an unknown one is always reported again.
             self._written.clear()
+        self.notify_listeners()
+        self._gateway.queue_virtual_gasvalve_report()
+
+    @callback
+    def notify_listeners(self) -> None:
         for listener in tuple(self._listeners):
             listener()
-        self._gateway.queue_virtual_gasvalve_report()
 
     def connection_changed(self) -> None:
         self._written.clear()

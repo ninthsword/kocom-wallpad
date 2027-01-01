@@ -16,9 +16,9 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import running_converters
-from .const import DOMAIN, VIRTUAL_GASVALVE
+from .const import DOMAIN, VIRTUAL_GASVALVE, converters
 from .entity_base import KocomBaseEntity, setup_entities
-from .functions import wallpad_id
+from .functions import wallpad_device_identifier
 from .gateway import KocomGateway
 from .models import DeviceState
 from .virtual_gasvalve import VirtualGasValve
@@ -114,10 +114,10 @@ class KocomConnectivity(BinarySensorEntity):
         """Attach a host-scoped connectivity sensor to the gateway's parent device."""
         self._gateway = gateway
         self._attr_unique_id = f"connectivity:{gateway.converter_id}"
-        if len(gateway.peers) > 1:
+        if len(converters(gateway.entry.data)) > 1:
             self._attr_translation_key = "converter_connectivity"
             self._attr_translation_placeholders = {"converter": gateway.name}
-        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, wallpad_id(gateway.entry))})
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, wallpad_device_identifier(gateway.entry))})
 
     @callback
     def _handle_change(self) -> None:

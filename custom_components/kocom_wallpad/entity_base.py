@@ -103,6 +103,16 @@ class KocomBaseEntity(RestoreEntity):
         else:
             return f"{self._device.key.room_index!s}-{self._device.key.device_index!s}"
 
+    @callback
+    def add_to_platform_abort(self) -> None:
+        """Remember the new carrier even when a recreated row is disabled."""
+        if (
+            self.hass is not None and self.registry_entry is not None
+            and self.registry_entry.disabled and self.gateway.converter_id is not None
+        ):
+            async_store_converter(self.hass, self.registry_entry, self.gateway.converter_id)
+        super().add_to_platform_abort()
+
     async def async_added_to_hass(self):
         for gateway in self.gateway.peers:
             self._unsubs.append(async_dispatcher_connect(

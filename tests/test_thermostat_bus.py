@@ -175,6 +175,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
 
     def _enable_cutoff_release(self) -> None:
         self.gateway.entry.data = MappingProxyType({const.CONF_CUTOFF_RELEASE_AFTER_LIGHT: True})
+        self.gateway._cutoff_release_enabled = True
         self.gateway.on_device_state(DeviceState(_CUTOFF, Platform.BINARY_SENSOR, {}, False))
 
     def _make_stale(self, room: int) -> None:

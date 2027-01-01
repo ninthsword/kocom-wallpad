@@ -2804,6 +2804,7 @@ class CutoffReleaseTests(unittest.IsolatedAsyncioTestCase):
 
     def start(self):
         self.gateway.entry.data = types.MappingProxyType({_RELEASE_OPTION: True})
+        self.gateway._cutoff_release_enabled = True
         self.gateway._connection_generation = 1
         self.gateway._connection_available = True
         self.cutoff()
@@ -4420,9 +4421,8 @@ class SerialExceptionRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_connection_closed()
 
     def start_sender(self, **entry_data: bool) -> tuple[KocomGateway, asyncio.Task]:
-        gateway = KocomGateway(create_autospec(HomeAssistant, instance=True),
-                               create_autospec(ConfigEntry, instance=True, data=_CONVERTED), "/test-only", None)
-        gateway.entry.data = types.MappingProxyType(entry_data)
+        entry = create_autospec(ConfigEntry, instance=True, data=types.MappingProxyType(entry_data))
+        gateway = KocomGateway(create_autospec(HomeAssistant, instance=True), entry, "/test-only", None)
         carry_rooms(gateway)
         gateway.conn = self.connection
         gateway._sync_connection_availability()

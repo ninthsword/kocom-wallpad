@@ -28,7 +28,12 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
 )
 
-from . import async_delete_converter, is_address_running
+from . import (
+    async_delete_converter,
+    async_disable_converter,
+    has_other_enabled,
+    is_address_configured,
+)
 from .boiler import DEFAULT_HEATING_STATE, boiler_sources
 from .const import (
     ACK_WAIT_RANGE,
@@ -41,6 +46,7 @@ from .const import (
     CONF_CONNECTED_DEVICES,
     CONF_CONVERTER_ID,
     CONF_CUTOFF_RELEASE_AFTER_LIGHT,
+    CONF_DISABLED,
     CONF_ELEVATOR_LINE,
     CONF_REPORT_WAIT,
     CONF_VIRTUAL_GASVALVE_CUT_ON,
@@ -59,6 +65,7 @@ from .const import (
     converter_name,
     converters,
     elevator_line,
+    is_converter_disabled,
     normalize_connected_devices,
     thermostat_wait_value,
     thermostat_waits,
@@ -131,16 +138,6 @@ def _virtual_gasvalve_settings(
         CONF_VIRTUAL_GASVALVE_CUT_RELAY: cut_relay,
         CONF_VIRTUAL_GASVALVE_CUT_ON: cut_on,
     }
-
-
-def _configured(hass: HomeAssistant, host: str) -> bool:
-    """Return whether a converter uses this address, in storage or still running after a refused unload."""
-    return any(
-        item.get(CONF_HOST) == host
-        for entry in hass.config_entries.async_entries(DOMAIN)
-        # An entry that is not converted yet still stores its lines.
-        for item in (*converters(entry.data), *(line.data for line in entry.subentries.values()))
-    ) or is_address_running(hass, host)
 
 
 def _merge_refusal(
@@ -300,6 +297,8 @@ class _ConverterForm:
         ack_wait, report_wait, malformed = thermostat_waits(data)
         if CONF_CUTOFF_RELEASE_AFTER_LIGHT in data and type(stored) is not bool:
             malformed.add(CONF_CUTOFF_RELEASE_AFTER_LIGHT)
+        if CONF_DISABLED in data and type(data[CONF_DISABLED]) is not bool:
+            malformed.add(CONF_DISABLED)
         selected = connected_devices(data)
         stored_devices = data.get(CONF_CONNECTED_DEVICES)
         if CONF_CONNECTED_DEVICES in data and (
@@ -434,7 +433,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             host = form.updates[CONF_HOST]
             await self.async_set_unique_id(host)
             self._abort_if_unique_id_configured()
-            if _configured(self.hass, host):
+            if is_address_configured(self.hass, host):
                 return self.async_abort(reason="already_configured")
             return self.async_create_entry(title=ENTRY_TITLE, data={
                 CONF_WALLPAD_ID: uuid4().hex, CONF_CONVERTER_ID: uuid4().hex, **form.updates,
@@ -475,7 +474,8 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self.async_step_converter()
         options = [
             SelectOptionDict(
-                value=_CHOSEN + item[CONF_CONVERTER_ID], label=f"{converter_name(item, index)} ({item[CONF_HOST]})"
+                value=_CHOSEN + item[CONF_CONVERTER_ID],
+                label=f"{converter_name(item, index)} ({item[CONF_HOST]}{', 비활성화됨' if is_converter_disabled(item) else ''})",
             )
             for index, item in enumerate(settings)
         ]
@@ -489,11 +489,18 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
         })))
 
+    def _reload_or_restart(self, entry: ConfigEntry) -> ConfigFlowResult:
+        if entry.state is ConfigEntryState.FAILED_UNLOAD:
+            return self.async_abort(reason="reconfigure_restart_required")
+        self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return self.async_abort(reason="reconfigure_successful")
+
     def _save(self, entry: ConfigEntry, settings: list[Mapping[str, Any]]) -> ConfigFlowResult:
         data = with_converters(entry.data, settings)
         if data == entry.data:
             return self.async_abort(reason="reconfigure_successful")
-        return self.async_update_reload_and_abort(entry, unique_id=settings[0][CONF_HOST], data=data)
+        self.hass.config_entries.async_update_entry(entry, unique_id=settings[0][CONF_HOST], data=data)
+        return self._reload_or_restart(entry)
 
     async def async_step_converter(
         self, user_input: dict[str, Any] | None = None
@@ -517,26 +524,44 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             if user_input.pop(_REMOVE, False):
                 if refusal := await async_delete_converter(self.hass, entry, current[CONF_CONVERTER_ID]):
                     return self.async_abort(reason=refusal)
-                self.hass.config_entries.async_schedule_reload(entry.entry_id)
-                return self.async_abort(reason="reconfigure_successful")
+                return self._reload_or_restart(entry)
             emptied = {CONF_NAME: "", CONF_HOST: "", CONF_PORT: None}
             user_input = {**(emptied if _is_full_form(user_input) else shown), **user_input}
         form = _ConverterForm(self.hass, named=True)
         schema = form.reconfigure(current, user_input)
+        converter_id = current[CONF_CONVERTER_ID]
+        other_enabled = has_other_enabled(settings, converter_id)
+        stored_disabled = is_converter_disabled(current)
+        disabled = user_input.get(CONF_DISABLED) if user_input is not None else None
+        form.suggestions[CONF_DISABLED] = disabled if type(disabled) is bool else stored_disabled and other_enabled
         if user_input is not None:
+            disabled = user_input.get(CONF_DISABLED, current.get(CONF_DISABLED, False))
             host, port = user_input[CONF_HOST], user_input[CONF_PORT]
             form.validate_address(host, port)
-            if host != current[CONF_HOST] and CONF_HOST not in form.errors and _configured(self.hass, host):
+            if host != current[CONF_HOST] and CONF_HOST not in form.errors and is_address_configured(self.hass, host):
                 form.errors[CONF_HOST] = "already_configured"
+            if type(disabled) is not bool:
+                form.errors[CONF_DISABLED] = "invalid_disabled"
+            elif disabled and not other_enabled:
+                form.errors[CONF_DISABLED] = "last_enabled_converter"
             if not form.errors:
-                # Deselection removes the stored keys, which a merge cannot do.
+                if user_input[CONF_NAME] != shown[CONF_NAME]:
+                    form.updates[CONF_NAME] = user_input[CONF_NAME]
+                if (host, port) != (shown[CONF_HOST], shown[CONF_PORT]):
+                    form.updates.update({CONF_HOST: host, CONF_PORT: None if host.startswith("/") else port})
+                if disabled and not stored_disabled:
+                    refusal = await async_disable_converter(
+                        self.hass, entry, converter_id,
+                        updates=form.updates, removed=form.removed, malformed=form.malformed,
+                    )
+                    if refusal:
+                        return self.async_abort(reason=refusal)
+                    return self._reload_or_restart(entry)
+                if not disabled:
+                    form.removed.add(CONF_DISABLED)
                 kept = {key: value for key, value in current.items()
                         if key not in form.malformed and key not in form.removed}
                 changed = {**kept, **form.updates}
-                if user_input[CONF_NAME] != shown[CONF_NAME]:
-                    changed[CONF_NAME] = user_input[CONF_NAME]
-                if (host, port) != (shown[CONF_HOST], shown[CONF_PORT]):
-                    changed.update({CONF_HOST: host, CONF_PORT: None if host.startswith("/") else port})
                 replaced = [changed if item is current else item for item in settings]
                 # Native equality treats numeric 0/1 as booleans. Remove
                 # malformed equivalents if the native merge would skip the write.
@@ -553,6 +578,8 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             vol.Optional(CONF_PORT): int,
             **{key: value for key, value in schema.schema.items() if key != CONF_NAME},
         }
+        if len(settings) > 1 or stored_disabled or CONF_DISABLED in form.malformed:
+            fields[vol.Optional(CONF_DISABLED)] = bool
         if len(settings) > 1:
             fields[vol.Optional(_REMOVE, default=False)] = bool
         return self.async_show_form(
@@ -573,7 +600,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
         schema = form.initial(user_input)
         if user_input is not None:
             if form.updates:
-                if _configured(self.hass, form.updates[CONF_HOST]):
+                if is_address_configured(self.hass, form.updates[CONF_HOST]):
                     return self.async_abort(reason="already_configured")
                 return self._save(entry, [
                     *converters(entry.data),
