@@ -307,6 +307,11 @@ class KocomGateway:
         self.entry = entry
         self.index = index
         self.converter_id = converter_id
+        settings = self.settings
+        self._cutoff_release_enabled: bool = (
+            isinstance(settings, Mapping) and settings.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT) is True
+        )
+        self.disabled_devices: set[str] = set()
         self.peers: tuple[KocomGateway, ...] = (self,)
         # Shared by the entry's converters: the one that carries each known device, by the device's unique id.
         # None stands for a device with a row that nothing carries at present.
@@ -381,7 +386,7 @@ class KocomGateway:
     async def async_start(self) -> None:
         self._stopping = False
         LOGGER.info("게이트웨이를 시작합니다: %s:%s", self.host, self.port or "")
-        if self.index == 0:
+        if self.peers[0] is self:
             self._opening = asyncio.create_task(self.conn.open())
             try:
                 await self._opening
@@ -1189,6 +1194,13 @@ class KocomGateway:
         if self._restore_mode and is_known and not self.carries(dev.key):
             # A stored packet can also hold devices that another converter carries.
             return
+        if self._restore_mode and self.converter_id is not None and not is_known:
+            # A saved frame may restore subtypes of its own slot, never discover adjacent slots.
+            uid = self._force_register_uid
+            same_slot = uid is not None and dev.key.unique_id.rpartition("-")[0] == uid.rpartition("-")[0]
+            legacy_cutoff = dev.key.device_type == DeviceType.LIGHTCUTOFF and uid == "1-0_0-0"
+            if not same_slot and not legacy_cutoff:
+                return
         is_live = not self._restore_mode and self.conn._is_connected()
         is_primary_report = is_live and self._is_primary_thermostat(dev)
         if is_primary_report:
@@ -1620,7 +1632,10 @@ class KocomGateway:
                 (SubType.FLOOR, Platform.SENSOR),
             ):
                 dev = DeviceState(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype), platform, {}, None)
-                if self.has_fixed_elevator and self.carriers.get(dev.key.unique_id) is None:
+                if (
+                    self.has_fixed_elevator and self.carriers.get(dev.key.unique_id) is None
+                    and dev.key.unique_id not in self.disabled_devices
+                ):
                     self._claim(dev)
                 if self.carries(dev.key) and self.registry.get(dev.key) is None:
                     self.registry.upsert(dev)
@@ -1654,6 +1669,7 @@ class KocomGateway:
 
     def _claim(self, dev: DeviceState) -> None:
         """Become the carrier of a device, also in its entity row for the next start."""
+        self.disabled_devices.discard(dev.key.unique_id)
         self.carriers[dev.key.unique_id] = self
         if self.converter_id is not None:
             row = device_row(self.hass, self.entry, dev.platform, dev.key.unique_id)
@@ -2105,6 +2121,7 @@ class KocomGateway:
                 item.key.device_type == DeviceType.LIGHT
                 and item.key.room_index != 255
                 and item.action in ("turn_on", "turn_off")
+                and self._cutoff_release_enabled
                 and self.settings.get(CONF_CUTOFF_RELEASE_AFTER_LIGHT) is True
                 and self.carries(item.key)
                 and not item.future.done()

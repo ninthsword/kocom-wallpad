@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import UserDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,11 +15,14 @@ from homeassistant.helpers.translation import async_get_translations
 
 from .const import (
     CONF_CONVERTER_ID,
+    CONF_DISABLED,
     DOMAIN,
+    LOGGER,
     PLATFORMS,
     DeviceType,
     SubType,
     converters,
+    is_converter_disabled,
     with_converters,
 )
 from .functions import (
@@ -57,6 +60,7 @@ class _Converters:
         self.running: dict[str, KocomGateway] = {}
         self.stopping: KocomGateway | None = None
         self.carriers: dict[str, KocomGateway | None] = {}
+        self.disabled_devices: set[str] = set()
         self.entities: dict[tuple[int, int, int, int], KocomBaseEntity] = {}
         self.home_targets: dict[int, float] = {}
         self.stats: dict[str, ThermostatBusStats] = {}
@@ -100,11 +104,68 @@ def is_address_running(hass: HomeAssistant, host: str) -> bool:
     )
 
 
+def is_address_configured(hass: HomeAssistant, host: str) -> bool:
+    """Return whether a converter uses this address, in storage or still running after a refused unload."""
+    return any(
+        item.get(CONF_HOST) == host
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        # An entry that is not converted yet still stores its lines.
+        for item in (*converters(entry.data), *(line.data for line in entry.subentries.values()))
+    ) or is_address_running(hass, host)
+
+
+def has_other_enabled(settings: list[Mapping[str, Any]], converter_id: str) -> bool:
+    return any(not is_converter_disabled(item) for item in settings if item[CONF_CONVERTER_ID] != converter_id)
+
+
 def _deletion_refusal(hass: HomeAssistant, entry: ConfigEntry, converter_id: str) -> str | None:
-    known = [item[CONF_CONVERTER_ID] for item in converters(entry.data)]
+    settings = converters(entry.data)
+    known = [item[CONF_CONVERTER_ID] for item in settings]
     if hass.config_entries.async_get_entry(entry.entry_id) is not entry or converter_id not in known:
         return "converter_gone"
-    return "last_converter" if len(known) == 1 else None
+    if len(known) == 1:
+        return "last_converter"
+    return None if has_other_enabled(settings, converter_id) else "last_enabled_converter"
+
+
+async def _stop_and_notify(state: _Converters, converter_id: str, gateway: KocomGateway) -> None:
+    """Reflect a single stop even if Home Assistant refuses the reload."""
+    await state.stop_one(converter_id)
+    gateway._sync_connection_availability()
+    if gateway.virtual_gasvalve is not None:
+        gateway.virtual_gasvalve.notify_listeners()
+
+
+async def async_disable_converter(
+    hass: HomeAssistant, entry: ConfigEntry, converter_id: str, *,
+    updates: dict[str, Any], removed: set[str], malformed: set[str],
+) -> str | None:
+    """Validate and store only this edit under the deletion lock before awaiting shutdown."""
+    state: _Converters | None = hass.data.get(DOMAIN, {}).get(_CONVERTERS, {}).get(entry.entry_id)
+    async with nullcontext() if state is None else state.lock:
+        settings = converters(entry.data)
+        current = next((item for item in settings if item[CONF_CONVERTER_ID] == converter_id), None)
+        if hass.config_entries.async_get_entry(entry.entry_id) is not entry or current is None:
+            return "converter_gone"
+        if not has_other_enabled(settings, converter_id):
+            return "last_enabled_converter"
+        if CONF_HOST in updates and updates[CONF_HOST] != current[CONF_HOST] and is_address_configured(hass, updates[CONF_HOST]):
+            return "already_configured"
+        kept = {key: value for key, value in current.items() if key not in removed and key not in malformed}
+        changed = {**kept, **updates, CONF_DISABLED: True}
+        replaced = [changed if item is current else item for item in settings]
+        # Force a real write for malformed numeric values equal to booleans.
+        if malformed and with_converters(entry.data, replaced) == entry.data:
+            hass.config_entries.async_update_entry(
+                entry, data=with_converters(entry.data, [kept if item is current else item for item in settings])
+            )
+        hass.config_entries.async_update_entry(
+            entry, unique_id=replaced[0][CONF_HOST], data=with_converters(entry.data, replaced)
+        )
+        if state is not None and (gateway := state.running.get(converter_id)) is not None:
+            await _stop_and_notify(state, converter_id, gateway)
+            state.stats.pop(converter_id, None)
+    return None
 
 
 async def async_delete_converter(hass: HomeAssistant, entry: ConfigEntry, converter_id: str) -> str | None:
@@ -118,9 +179,7 @@ async def async_delete_converter(hass: HomeAssistant, entry: ConfigEntry, conver
         if refusal := _deletion_refusal(hass, entry, converter_id):
             return refusal
         if state is not None and (gateway := state.running.get(converter_id)) is not None:
-            await state.stop_one(converter_id)
-            # Its entities show the lost connection until the reload.
-            gateway._sync_connection_availability()
+            await _stop_and_notify(state, converter_id, gateway)
             # Other settings may have changed during the stop.
             if refusal := _deletion_refusal(hass, entry, converter_id):
                 return refusal
@@ -148,26 +207,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data = hass.data.setdefault(DOMAIN, {})
     state: _Converters = data.setdefault(_CONVERTERS, {}).setdefault(entry.entry_id, _Converters())
     state.carriers.clear()
+    state.disabled_devices.clear()
     state.entities.clear()
     state.home_targets.clear()
     state.stop_listener = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, state.stop)
     entry.async_on_unload(state.unlisten_stop)
     settings = converters(entry.data)
-    for key in state.stats.keys() - {item[CONF_CONVERTER_ID] for item in settings}:
+    for key in state.stats.keys() - {item[CONF_CONVERTER_ID] for item in settings if not is_converter_disabled(item)}:
         del state.stats[key]
     data.setdefault(_BUS_STATS, {})[entry.entry_id] = state.stats
     try:
         for index, item in enumerate(settings):
+            if is_converter_disabled(item):
+                continue
             key: str = item[CONF_CONVERTER_ID]
             gateway = KocomGateway(hass, entry, item[CONF_HOST], item[CONF_PORT], index, key)
             gateway.device_registry_id = parent.id
             gateway.carriers = state.carriers
+            gateway.disabled_devices = state.disabled_devices
             cast(Any, gateway.controller)._home_targets = _HomeTargets(gateway, state.home_targets)
             gateway.thermostat_bus_stats = state.stats.setdefault(key, ThermostatBusStats())
             state.running[key] = gateway
+        if not state.running:
+            LOGGER.warning("활성화된 변환기가 없습니다")
+            state.unlisten_stop()
+            return False
         # Before any gateway starts, so that no report or write is judged without it.
+        carriers = async_assign_rows(hass, entry, disabled_devices=state.disabled_devices)
         state.carriers.update({
-            device: state.running.get(converter or "") for device, converter in async_assign_rows(hass, entry).items()
+            device: state.running.get(converter or "") for device, converter in carriers.items()
         })
         gateways = tuple(state.running.values())
         for gateway in gateways:

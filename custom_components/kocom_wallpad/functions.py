@@ -23,6 +23,7 @@ from .const import (
     connected_devices,
     converters,
     elevator_line,
+    is_converter_disabled,
     with_converters,
 )
 
@@ -41,10 +42,18 @@ FUNCTIONS = {
     DeviceType.AIRQUALITY: ("KOCOM AIRQUALITY", "공기질"),
 }
 
+_FUNCTION_IDENTIFIERS = frozenset(identifier for identifier, _ in FUNCTIONS.values())
+
 
 def wallpad_id(entry: ConfigEntry) -> str:
     """Return the lasting text that scopes the unique ids of the wallpad's devices."""
     return entry.data[CONF_WALLPAD_ID]
+
+
+def wallpad_device_identifier(entry: ConfigEntry) -> str:
+    """Keep the parent distinct from function devices even for a legacy host id."""
+    wid = wallpad_id(entry)
+    return f"wallpad:{wid}" if wid in _FUNCTION_IDENTIFIERS else wid
 
 
 def row_converter(row: er.RegistryEntry) -> str | None:
@@ -108,13 +117,18 @@ def _identifiers(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, str]:
 @callback
 def async_wallpad_device(hass: HomeAssistant, entry: ConfigEntry) -> dr.DeviceEntry:
     """Create or return the device that stands for the wallpad itself."""
-    return dr.async_get(hass).async_get_or_create(
+    identifier = wallpad_device_identifier(entry)
+    parent = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, wallpad_id(entry))},
+        identifiers={(DOMAIN, identifier)},
         manufacturer="KOCOM",
         model="Kocom Wallpad",
         name=ENTRY_TITLE,
     )
+    if identifier != wallpad_id(entry) and entry.minor_version >= 2:
+        # Earlier conversions could leave the parent and function sharing a device.
+        _async_group_by_function(hass, entry, parent)
+    return parent
 
 
 def _function_device(
@@ -163,7 +177,7 @@ def async_remove_empty_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
     devices = dr.async_get(hass)
     used = {row.device_id for row in _rows(hass, entry)}
     for device in dr.async_entries_for_config_entry(devices, entry.entry_id):
-        if device.id not in used and (DOMAIN, wallpad_id(entry)) not in device.identifiers:
+        if device.id not in used and (DOMAIN, wallpad_device_identifier(entry)) not in device.identifiers:
             devices.async_remove_device(device.id)
 
 
@@ -176,7 +190,11 @@ def _async_group_by_function(hass: HomeAssistant, entry: ConfigEntry, parent: dr
             continue
         rows: dict[str, list[tuple[DeviceType, er.RegistryEntry]]] = defaultdict(list)
         for row in er.async_entries_for_device(entities, device.id, include_disabled_entities=True):
-            if row.config_entry_id == entry.entry_id and (kind := row_device_type(row)):
+            if row.config_entry_id != entry.entry_id:
+                continue
+            if row.unique_id.startswith("connectivity:") and device.id != parent.id:
+                _async_join(hass, row, parent, device)
+            elif kind := row_device_type(row):
                 rows[FUNCTIONS[kind][0]].append((kind, row))
         own = next((identifier for identifier, _ in FUNCTIONS.values() if identifier in rows), None)
         if own is None:
@@ -328,21 +346,30 @@ def async_take_rows(hass: HomeAssistant, source: ConfigEntry, entry: ConfigEntry
 
 
 @callback
-def async_assign_rows(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, str | None]:
+def async_assign_rows(
+    hass: HomeAssistant, entry: ConfigEntry, disabled_devices: set[str] | None = None
+) -> dict[str, str | None]:
     """Give a row whose converter does not select its kind any more to the first that does.
 
     Return the converter that carries each device with a row, None where nothing does.
     """
     carriers: dict[str, str | None] = {}
     settings = converters(entry.data)
+    enabled = [item for item in settings if not is_converter_disabled(item)]
+    disabled_ids = {item[CONF_CONVERTER_ID] for item in settings if is_converter_disabled(item)}
     known = {item[CONF_CONVERTER_ID] for item in settings}
     for row in _rows(hass, entry):
         if not is_provided(row, entry):
             continue
         converter = row_converter(row)
-        kind = cast(DeviceType, row_device_type(row))
-        selecting = [item for item in settings if DEVICE_KIND_BY_TYPE[kind] in connected_devices(item)]
         device = row.unique_id.partition(":")[0]
+        if converter in disabled_ids:
+            carriers[device] = None
+            if disabled_devices is not None:
+                disabled_devices.add(device)
+            continue
+        kind = cast(DeviceType, row_device_type(row))
+        selecting = [item for item in enabled if DEVICE_KIND_BY_TYPE[kind] in connected_devices(item)]
         # The row of a deleted converter goes with it, unless another one reports the device first. One of a kind
         # that nothing selects stays as it is, neither restored nor written, until a converter selects it again.
         if not selecting or (converter is not None and converter not in known):

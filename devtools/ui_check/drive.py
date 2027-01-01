@@ -32,6 +32,7 @@ ENTITY_COUNT = 20  # 19 decoded from the synthetic frames and the connectivity s
 LISTED_ENTITIES = ("호출 0-0", "방향 0-0", "현관 0-0", "CO2 0-0", "2-0", "255-0")
 CONVERTER_LIST = "설정할 변환기를 고르거나 변환기를 추가하세요."
 ADD_CONVERTER = "변환기 추가"
+DISABLE_CONVERTER = "이 변환기 비활성화"
 REMOVE_CONVERTER = "이 변환기 삭제"
 CONVERTER_FORM = "변환기의 이름과 주소, 연결된 장치, 통신 및 난방 표시 설정을 변경하세요."
 CONNECTED_DEVICES = "연결된 장치"
@@ -379,6 +380,7 @@ def reconfigure_settings(page: Page, base: str, shots: Shots, wallpad_port: int)
         kept(flow.get_by_role("textbox", name="호스트"), HOST, "호스트", "reconfigure")
         kept(flow.get_by_role("spinbutton", name="포트"), str(wallpad_port), "포트", "reconfigure")
         # The only converter cannot be deleted.
+        expect(flow.get_by_role("checkbox", name=DISABLE_CONVERTER)).to_have_count(0)
         expect(flow.get_by_role("checkbox", name=REMOVE_CONVERTER)).to_have_count(0)
         kept(ack, ack_value, ACK_WAIT, "reconfigure")
         kept(report, report_value, REPORT_WAIT, "reconfigure")
@@ -626,6 +628,9 @@ def reconfigure_settings(page: Page, base: str, shots: Shots, wallpad_port: int)
     choice.click()
     expect(choice).to_be_checked()
     submit(dialog)
+    disable = flow.get_by_role("checkbox", name=DISABLE_CONVERTER)
+    see(disable, DISABLE_CONVERTER, "converter form")
+    expect(disable).not_to_be_checked()
     remove = flow.get_by_role("checkbox", name=REMOVE_CONVERTER)
     see(remove, REMOVE_CONVERTER, "converter form")
     expect(remove).not_to_be_checked()
@@ -637,8 +642,33 @@ def reconfigure_settings(page: Page, base: str, shots: Shots, wallpad_port: int)
         remove.scroll_into_view_if_needed()
         expect(remove).to_be_in_viewport()
         shots.take(page, f"22-converter-form-delete-{viewport['width']}")
-    flow.get_by_role("button", name="닫기", exact=True).click()
-    expect(dialog).not_to_be_visible()
+    sensors = page.evaluate("""names => {
+        const states = Object.values(document.querySelector('home-assistant').hass.states);
+        return names.map(name => states.find(state => state.entity_id.startsWith('binary_sensor.')
+            && state.attributes.friendly_name?.endsWith(name + ' 연결 상태')).entity_id);
+    }""", ["변환기 1", SECOND_NAME])
+    disable.press("Space")
+    expect(disable).to_be_checked()
+    save(dialog)
+
+    def wait_for_connectivity(second: str) -> None:
+        page.wait_for_function("""([first, second, expected]) => {
+            const states = document.querySelector('home-assistant').hass.states;
+            return states[first]?.state === 'on' && states[second]?.state === expected;
+        }""", arg=[*sensors, second], timeout=WAIT_MS)
+
+    wait_for_connectivity("unavailable")
+    dialog, _trigger = open_list()
+    choice = flow.get_by_role("radio", name=f"{SECOND_NAME} ({SECOND_HOST}, 비활성화됨)", exact=True)
+    expect(choice).to_be_visible()
+    shots.take(page, "22-converter-disabled-list-1440")
+    choice.click()
+    submit(dialog)
+    expect(disable).to_be_checked()
+    disable.press("Space")
+    expect(disable).not_to_be_checked()
+    save(dialog)
+    wait_for_connectivity("on")
     page.goto(base + "/config/integrations/integration/kocom_wallpad")
     see_text(page, f"{len(DEVICES)}개 기기", "integration page with two converters")
     see_text(page, f"{ENTITY_COUNT + 1}개 엔티티", "integration page with two converters")

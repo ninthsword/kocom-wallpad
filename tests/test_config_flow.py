@@ -347,7 +347,7 @@ def _run_real_ha_tests():
                     self.assertTrue(steps[step]["title"])
                 self.assertEqual({"name", *steps["user"]["data"]}, set(steps["add"]["data"]))
                 self.assertEqual(
-                    {*steps["add"]["data"], CONF_ACK_WAIT, CONF_REPORT_WAIT, "remove_converter"},
+                    {*steps["add"]["data"], CONF_ACK_WAIT, CONF_REPORT_WAIT, "disabled", "remove_converter"},
                     set(steps["converter"]["data"]),
                 )
                 self.assertLessEqual(set(steps["user"]["data_description"]), set(steps["converter"]["data_description"]))
@@ -533,6 +533,59 @@ def _run_real_ha_tests():
                 second[k] for k in ("name", connected_key, "host", CONF_CONVERTER_ID)
             ))
             self.assert_identity()
+
+        async def test_disable_without_setup_preserves_partial_edits_and_suggestions(self):
+            await self.submit(await self.open_reconfigure("add"), {"name": "둘째", "host": "second.invalid"})
+            key = self.entry.data["converters"][0]["id"]
+
+            def suggested(form):
+                field = next(k for k in self.schema(form).schema if str(k) == "disabled")
+                return field.description["suggested_value"]
+
+            form = await self.open_reconfigure(key)
+            self.assertIs(suggested(form), False)
+            invalid = await self.submit(form, {"disabled": True, "ack_wait": 0})
+            self.assertEqual({"ack_wait": "invalid_ack_wait"}, invalid.get("errors"))
+            self.assertIs(suggested(invalid), True)
+            await self.submit(invalid, {"disabled": True})
+            disabled = self.entry.data["converters"][0]
+            self.assertIs(disabled["disabled"], True)
+            options = self.schema(await self.open_list()).schema["converter"].config["options"]
+            self.assertEqual("둘째 (second.invalid, 비활성화됨)", options[1]["label"])
+            form = await self.open_reconfigure(key)
+            self.assertIs(suggested(form), True)
+            await self.submit(form, {"name": "현관"})
+            self.assertEqual({**disabled, "name": "현관"}, self.entry.data["converters"][0])
+            for values, field, error in (
+                ({"disabled": True}, "disabled", "last_enabled_converter"),
+                ({"host": "second.invalid"}, "host", "already_configured"),
+            ):
+                result = await self.submit(await self.open_reconfigure(), values)
+                self.assertEqual({field: error}, result.get("errors"))
+            result = await self.submit(await self.open_reconfigure(), {"remove_converter": True})
+            self.assertEqual("last_enabled_converter", result.get("reason"))
+            await self.submit(await self.open_reconfigure(key), {"remove_converter": True, "disabled": True})
+            self.assertNotIn("converters", self.entry.data)
+
+        async def test_malformed_disabled_requires_an_explicit_boolean(self):
+            for value in ("yes", 1, None):
+                self.manager.async_update_entry(self.entry, data={**self.entry.data, "disabled": value})
+                form = await self.open_reconfigure()
+                self.assertIn("disabled", self.schema(form).schema)
+                for values in ({}, {"disabled": 1}, {"disabled": "yes"}):
+                    result = await self.flow.async_step_converter(values)
+                    self.assertEqual({"disabled": "invalid_disabled"}, result.get("errors"))
+                await self.submit(form, {"disabled": False})
+                self.assertNotIn("disabled", self.entry.data)
+            await self.submit(await self.open_reconfigure("add"), {"name": "둘째", "host": "second.invalid"})
+            self.manager.async_update_entry(self.entry, data={
+                **self.entry.data, "disabled": 1, "ack_wait": 1.0, "report_wait": 5.0, self.key: False,
+            })
+            form = await self.open_reconfigure()
+            invalid = await self.submit(form, {})
+            self.assertEqual({"disabled": "invalid_disabled"}, invalid.get("errors"))
+            await self.submit(invalid, {"disabled": True})
+            self.assertIs(self.entry.data["disabled"], True)
 
         async def test_serial_and_tcp_addresses_replace_each_other(self):
             for submission, stored in (
