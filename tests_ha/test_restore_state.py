@@ -40,7 +40,7 @@ async def live_thermostat(hass: HomeAssistant):
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        gateway = hass.data[DOMAIN][entry.entry_id]
+        gateway = next(iter(entry.runtime_data.running.values()))
         key = DeviceKey(DeviceType.THERMOSTAT, 1, 0, SubType.NONE)
         entity_id = er.async_get(hass).async_get_entity_id(
             Platform.CLIMATE, DOMAIN, f"{key.unique_id}:wallpad.invalid"

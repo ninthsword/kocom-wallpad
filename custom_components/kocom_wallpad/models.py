@@ -43,13 +43,14 @@ AIRCONDITIONER_FAN_MAP = {
 }
 
 VENTILATION_PRESET_MAP = {
-    0x00: "unknown",
     0x01: "ventilation",
     0x02: "auto",
     0x03: "bypass",
     0x05: "sleep",
-    0x08: "air purification"
+    0x08: "air_purification"
 }
+
+ELEVATOR_DIRECTIONS: tuple[str, ...] = ("idle", "upward", "downward", "arrival", "called")
 
 ELEVATOR_DIRECTION_MAP = {
     0x00: "idle",

@@ -1,5 +1,25 @@
 {
     "title": "코콤 월패드",
+    "exceptions": {
+        "no_enabled_converters": {
+            "message": "활성화된 변환기가 없습니다. 변환기를 하나 이상 활성화하세요."
+        },
+        "not_connected": {
+            "message": "코콤 월패드에 연결할 수 없습니다."
+        },
+        "command_failed": {
+            "message": "코콤 월패드 명령에 실패했습니다."
+        },
+        "unsupported_hvac_mode": {
+            "message": "지원하지 않는 냉난방 모드입니다. ({hvac_mode})"
+        },
+        "unsupported_ac_mode_with_temperature": {
+            "message": "{hvac_mode} 모드에서는 희망 온도를 설정할 수 없습니다."
+        },
+        "unsupported_preset_mode": {
+            "message": "지원하지 않는 환기 모드입니다. ({preset_mode})"
+        }
+    },
     "config": {
         "step": {
             "user": {
@@ -128,7 +148,6 @@
         },
         "abort": {
             "already_configured": "이미 등록된 변환기입니다.",
-            "single_instance_allowed": "단일 구성만 허용됩니다.",
             "reconfigure_successful": "설정을 저장했습니다.",
             "entry_gone": "재구성하던 항목이 없습니다. 삭제했거나 다른 항목에 합쳤는지 통합구성요소 화면에서 확인하세요.",
             "converter_gone": "선택한 변환기가 없습니다. 재구성을 다시 여세요.",
@@ -143,7 +162,6 @@
         "error": {
             "invalid_host": "호스트 또는 시리얼 장치 경로를 입력하세요.",
             "invalid_port": "TCP 포트는 1부터 65535 사이의 값으로 입력하세요.",
-            "cannot_connect": "연결할 수 없습니다.",
             "invalid_elevator_line": "엘리베이터 통신 방식을 자동, 월패드, 현관 패널 중에서 선택하세요.",
             "no_connected_devices": "연결된 장치를 하나 이상 선택하세요.",
             "last_enabled_converter": "활성화된 마지막 변환기는 비활성화할 수 없습니다. 모두 중지하려면 코콤 월패드 항목을 비활성화하세요.",
@@ -209,12 +227,6 @@
         "switch": {
             "outlet": {
                 "name": "{id}"
-            },
-            "gasvalve": {
-                "name": "{id}"
-            },
-            "elevator": {
-                "name": "호출 {id}"
             }
         },
         "climate": {
@@ -271,7 +283,7 @@
                             "ventilation": "환기",
                             "sleep": "수면",
                             "bypass": "바이패스",
-                            "unknown": "알 수 없음"
+                            "air_purification": "공기청정"
                         }
                     }
                 }
@@ -279,7 +291,14 @@
         },
         "sensor": {
             "elevator-direction": {
-                "name": "방향 {id}"
+                "name": "방향 {id}",
+                "state": {
+                    "idle": "대기",
+                    "upward": "상승",
+                    "downward": "하강",
+                    "arrival": "도착",
+                    "called": "호출"
+                }
             },
             "elevator-floor": {
                 "name": "층수 {id}"
@@ -333,7 +352,58 @@
             },
             "virtual_gasvalve": {
                 "name": "가상 단말기"
+            },
+            "elevator-call": {
+                "name": "호출 상태 {id}"
             }
+        },
+        "button": {
+            "elevator": {
+                "name": "호출 {id}"
+            }
+        },
+        "valve": {
+            "gasvalve": {
+                "name": "{id}"
+            }
+        }
+    },
+    "device": {
+        "wallpad": {
+            "name": "코콤 월패드"
+        },
+        "light": {
+            "name": "조명"
+        },
+        "lightcutoff": {
+            "name": "일괄소등"
+        },
+        "outlet": {
+            "name": "콘센트"
+        },
+        "thermostat": {
+            "name": "난방"
+        },
+        "airconditioner": {
+            "name": "에어컨"
+        },
+        "ventilation": {
+            "name": "환기"
+        },
+        "gasvalve": {
+            "name": "가스밸브"
+        },
+        "virtual_gasvalve": {
+            "name": "가스밸브"
+        },
+        "elevator": {
+            "name": "엘리베이터"
+        },
+        "motion": {
+            "name": "움직임 감지기"
+        },
+        "airquality": {
+            "name": "공기질"
         }
     }
 }

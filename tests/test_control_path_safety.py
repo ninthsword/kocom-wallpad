@@ -44,12 +44,16 @@ def _install_homeassistant_shims() -> None:
     class Platform(Enum):
         LIGHT = "light"
         SWITCH = "switch"
+        BUTTON = "button"
+        VALVE = "valve"
         CLIMATE = "climate"
         FAN = "fan"
         SENSOR = "sensor"
         BINARY_SENSOR = "binary_sensor"
 
-    _set_attributes(const, Platform=Platform)
+    _set_attributes(const, Platform=Platform, PERCENTAGE="%", EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"))
+    _set_attributes(const, UnitOfDensity=types.SimpleNamespace(MICROGRAMS_PER_CUBIC_METER="μg/m³"))
+    _set_attributes(const, UnitOfRatio=types.SimpleNamespace(PARTS_PER_MILLION="ppm"))
     _set_attributes(const, UnitOfTemperature=types.SimpleNamespace(CELSIUS="°C"))
     _set_attributes(const, ATTR_TEMPERATURE="temperature")
     _set_attributes(const, ATTR_RESTORED="restored", ATTR_UNIT_OF_MEASUREMENT="unit_of_measurement")
@@ -59,7 +63,7 @@ def _install_homeassistant_shims() -> None:
     _set_attributes(homeassistant, const=const)
 
     core = _module("homeassistant.core")
-    _set_attributes(core, HomeAssistant=object)
+    _set_attributes(core, HomeAssistant=object, split_entity_id=lambda value: value.split("."))
     _set_attributes(core, Event=object, EventStateChangedData=dict, State=object)
     _set_attributes(core, valid_entity_id=lambda value: value.count(".") == 1 and all(value.split(".")))
     _set_attributes(core, callback=lambda function: function)
@@ -72,7 +76,7 @@ def _install_homeassistant_shims() -> None:
 
     _set_attributes(core, Context=_Context)
     config_entries = _module("homeassistant.config_entries")
-    _set_attributes(config_entries, ConfigEntry=object)
+    _set_attributes(config_entries, ConfigEntry=dict)
 
     components = _module("homeassistant.components")
     climate = _module("homeassistant.components.climate")
@@ -107,8 +111,8 @@ def _install_homeassistant_shims() -> None:
     _set_attributes(light_const, ColorMode=vars(light)["ColorMode"])
     _set_attributes(components, light=light)
     for package, attr, value in (
-        ("sensor", "SensorDeviceClass", types.SimpleNamespace(TEMPERATURE="temperature", CO2="co2", PM10="pm10", PM25="pm25", VOLATILE_ORGANIC_COMPOUNDS="volatile_organic_compounds", HUMIDITY="humidity")),
-        ("binary_sensor", "BinarySensorDeviceClass", types.SimpleNamespace(PROBLEM="problem", MOTION="motion")),
+        ("sensor", "SensorDeviceClass", types.SimpleNamespace(ENUM="enum", TEMPERATURE="temperature", CO2="co2", PM10="pm10", PM25="pm25", VOLATILE_ORGANIC_COMPOUNDS="volatile_organic_compounds", HUMIDITY="humidity")),
+        ("binary_sensor", "BinarySensorDeviceClass", types.SimpleNamespace(OPENING="opening", CONNECTIVITY="connectivity", PROBLEM="problem", MOTION="motion")),
         ("switch", "SwitchDeviceClass", types.SimpleNamespace(OUTLET="outlet")),
     ):
         module = _module(f"homeassistant.components.{package}")
@@ -126,6 +130,11 @@ def _install_homeassistant_shims() -> None:
         setattr(module, f"{package.title().replace('_', '')}EntityDescription", _EntityDescription)
         setattr(components, package, module)
 
+    _set_attributes(_module("homeassistant.components.button"), ButtonEntity=object, ButtonEntityDescription=_EntityDescription)
+    _set_attributes(_module("homeassistant.components.valve.entity"), ValveEntity=object, ValveEntityDescription=_EntityDescription)
+    _set_attributes(_module("homeassistant.components.valve.const"),
+                    ValveDeviceClass=types.SimpleNamespace(GAS="gas"), ValveEntityFeature=types.SimpleNamespace(CLOSE=2))
+    _set_attributes(vars(components)["binary_sensor"], BinarySensorEntity=object)
     fan = _module("homeassistant.components.fan")
     _set_attributes(fan, FanEntityDescription=_EntityDescription)
     _set_attributes(fan, FanEntity=object)
@@ -172,7 +181,7 @@ def _install_homeassistant_shims() -> None:
     _set_attributes(restore_state, async_get=lambda hass: types.SimpleNamespace(last_states={}))
     _set_attributes(restore_state, RestoreEntity=_RestoreEntity)
     _set_attributes(restore_state, RestoredExtraData=lambda value: value)
-    _set_attributes(_module("homeassistant.helpers.translation"), async_get_translations=AsyncMock(return_value={}))
+    _set_attributes(_module("homeassistant.helpers.translation"), async_get_translations=AsyncMock(return_value={}), async_get_cached_translations=Mock(return_value={}))
     dispatcher = _module("homeassistant.helpers.dispatcher")
     _set_attributes(dispatcher, async_dispatcher_send=lambda *args, **kwargs: None)
     _set_attributes(dispatcher, async_dispatcher_connect=lambda *_args, **_kwargs: lambda: None)
@@ -181,7 +190,13 @@ def _install_homeassistant_shims() -> None:
     entity_platform = _module("homeassistant.helpers.entity_platform")
     _set_attributes(entity_platform, AddEntitiesCallback=object, AddConfigEntryEntitiesCallback=object)
     exceptions = _module("homeassistant.exceptions")
-    _set_attributes(exceptions, HomeAssistantError=type("HomeAssistantError", (Exception,), {}))
+    _set_attributes(exceptions, ConfigEntryError=Exception)
+    class _Error(Exception):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args)
+            self.__dict__.update(kwargs)
+
+    _set_attributes(exceptions, HomeAssistantError=_Error, ServiceValidationError=type("ServiceValidationError", (_Error,), {}))
     _set_attributes(helpers, entity=entity)
     _set_attributes(helpers, entity_registry=entity_registry)
     _set_attributes(helpers, device_registry=device_registry)
@@ -190,6 +205,7 @@ def _install_homeassistant_shims() -> None:
     _set_attributes(_module("serialx"), open_serial_connection=None,
                     SerialException=type("SerialException", (Exception,), {}))
     util = _module("homeassistant.util")
+    _set_attributes(_module("homeassistant.util.hass_dict"), HassKey=str)
     percentage = _module("homeassistant.util.percentage")
     _set_attributes(percentage, ordered_list_item_to_percentage=lambda values, value: int(
         values.index(value) * 100 / max(len(values) - 1, 1)
@@ -207,13 +223,15 @@ from homeassistant.components.sensor import SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 import custom_components.kocom_wallpad as integration_module
 from custom_components.kocom_wallpad import async_setup_entry
 from custom_components.kocom_wallpad import functions as functions_module
 from custom_components.kocom_wallpad import gateway as gateway_module
 from custom_components.kocom_wallpad import transport as transport_module
+from custom_components.kocom_wallpad.binary_sensor import KocomBinarySensor
+from custom_components.kocom_wallpad.button import KocomButton
 from custom_components.kocom_wallpad.climate import KocomClimate
 from custom_components.kocom_wallpad.const import DeviceType, SubType
 from custom_components.kocom_wallpad.controller import KocomController, PacketFrame
@@ -225,8 +243,18 @@ from custom_components.kocom_wallpad.models import DeviceKey, DeviceState
 from custom_components.kocom_wallpad.sensor import KocomSensor
 from custom_components.kocom_wallpad.switch import KocomSwitch
 from custom_components.kocom_wallpad.transport import AsyncConnection
+from custom_components.kocom_wallpad.valve import KocomValve
 
 _CONVERTED = {"wallpad_id": "test", "id": "test"}
+
+
+def background_task(hass, coro, name, *, eager_start=True):
+    assert not eager_start
+    return asyncio.create_task(coro)
+
+
+def offline_entry(**kwargs):
+    return create_autospec(ConfigEntry, instance=True, async_create_background_task=background_task, **kwargs)
 
 
 def carry_rooms(gateway: KocomGateway) -> None:
@@ -397,10 +425,10 @@ class ControllerSafetyTests(unittest.TestCase):
     def test_gasvalve_lock_action_uses_command_and_callable_expectation(self):
         controller = KocomController(_ControllerGateway())
         key = DeviceKey(DeviceType.GASVALVE, 1, 0, SubType.NONE)
-        off_state = DeviceState(key, Platform.SWITCH, {}, False)
-        on_state = DeviceState(key, Platform.SWITCH, {}, True)
+        off_state = DeviceState(key, Platform.VALVE, {}, False)
+        on_state = DeviceState(key, Platform.VALVE, {}, True)
 
-        packet, expect, _ = controller.generate_command(key, "turn_off")
+        packet, expect, _ = controller.generate_command(key, "close_valve")
 
         self.assertEqual(0x02, packet[9])
         self.assertTrue(callable(expect))
@@ -411,7 +439,7 @@ class ControllerSafetyTests(unittest.TestCase):
         controller = KocomController(_ControllerGateway())
         key = DeviceKey(DeviceType.GASVALVE, 1, 0, SubType.NONE)
 
-        for action in ("turn_on", "set_temperature", "status_query"):
+        for action in ("turn_on", "turn_off", "set_temperature", "status_query"):
             with self.subTest(action=action), self.assertRaises(ValueError):
                 controller.generate_command(key, action)
 
@@ -499,7 +527,7 @@ _CONTROL_ECHO_CASES = (
     (DeviceKey(DeviceType.VENTILATION, 0, 0, SubType.NONE),
      "set_preset", {"preset_mode": "auto"}, "vent_on"),
     (DeviceKey(DeviceType.GASVALVE, 1, 0, SubType.NONE),
-     "turn_off", {}, "gas_closed"),
+     "close_valve", {}, "gas_closed"),
 )
 
 
@@ -789,8 +817,8 @@ class ProtocolFixtureTests(unittest.TestCase):
 
     def test_all_ventilation_tokens_keep_their_encoding(self):
         key = DeviceKey(DeviceType.VENTILATION, 0, 0, SubType.NONE)
-        for token, value in (("unknown", 0), ("ventilation", 1), ("auto", 2),
-                             ("bypass", 3), ("sleep", 5), ("air purification", 8)):
+        for token, value in (("ventilation", 1), ("auto", 2),
+                             ("bypass", 3), ("sleep", 5), ("air_purification", 8)):
             with self.subTest(token=token):
                 packet, _, _ = self.controller.generate_command(key, "set_preset", preset_mode=token)
                 self.assertEqual(value, packet[11])
@@ -838,15 +866,19 @@ class ProtocolFixtureTests(unittest.TestCase):
 
     def test_consecutive_elevator_direction_and_floor_reports(self):
         for name, expected in (
-            ("elevator_down", [True, "downward", "B2"]),
-            ("elevator_arrival", [False, "arrival", "12"]),
+            ("elevator_down", [True, True, "downward", "B2"]),
+            ("elevator_arrival", [False, False, "arrival", "12"]),
         ):
             states = self.report(name)
             self.assertEqual(expected, [state.state for state in states])
-            for state, subtype, platform in zip(states, (SubType.NONE, SubType.DIRECTION, SubType.FLOOR),
-                                                 (Platform.SWITCH, Platform.SENSOR, Platform.SENSOR), strict=True):
+            for state, subtype, platform in zip(states, (SubType.NONE, SubType.CALL, SubType.DIRECTION, SubType.FLOOR),
+                                                 (Platform.BUTTON, Platform.BINARY_SENSOR, Platform.SENSOR, Platform.SENSOR), strict=True):
                 self.assert_device(state, DeviceType.ELEVATOR, 0, subtype, platform)
-                self.assertEqual({}, state.attribute)
+                if subtype == SubType.DIRECTION:
+                    self.assertEqual("enum", state.attribute["device_class"])
+                    self.assertEqual(["idle", "upward", "downward", "arrival", "called"], state.attribute["options"])
+                else:
+                    self.assertEqual({}, state.attribute)
 
     def test_consecutive_motion_reports(self):
         for name, expected in (("motion_on", True), ("motion_off", False)):
@@ -860,10 +892,10 @@ class ProtocolFixtureTests(unittest.TestCase):
         first = self.report("airquality_status")
         second = self.report("airquality_query")
         expected = (
-            (SubType.PM10, 35, "pm10", "µg/m³"),
-            (SubType.PM25, 17, "pm25", "µg/m³"),
+            (SubType.PM10, 35, "pm10", "μg/m³"),
+            (SubType.PM25, 17, "pm25", "μg/m³"),
             (SubType.CO2, 600, "co2", "ppm"),
-            (SubType.VOC, 300, "volatile_organic_compounds", "µg/m³"),
+            (SubType.VOC, 300, "volatile_organic_compounds", "μg/m³"),
             (SubType.TEMP, 25, "temperature", "°C"),
             (SubType.HUMIDITY, 50, "humidity", "%"),
         )
@@ -1024,14 +1056,14 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(gateway_module, "AsyncConnection", _FakeConnection):
             self.gateway = KocomGateway(
                 create_autospec(HomeAssistant, instance=True),
-                create_autospec(ConfigEntry, instance=True, entry_id="entry", data=_CONVERTED),
+                offline_entry(entry_id="entry", data=_CONVERTED),
                 "test", 1,
             )
         self.entity_id = "climate.thermostat_1"
         self.key = DeviceKey(DeviceType.THERMOSTAT, 1, 0, SubType.NONE)
         self.packet = _thermostat_frame(21, 20).raw
         self.device_storage = {"restored_marker": ["preserved"]}
-        self.stored_state = types.SimpleNamespace(extra_data=types.SimpleNamespace(
+        self.stored_state = types.SimpleNamespace(last_seen=1, extra_data=types.SimpleNamespace(
             as_dict=lambda: {
                 "packet": self.packet.hex(),
                 "device_storage": self.device_storage,
@@ -1040,7 +1072,7 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
 
     async def _restore(self, store) -> None:
         entry = types.SimpleNamespace(
-            entity_id=self.entity_id, unique_id=f"{self.key.unique_id}:test"
+            entity_id=self.entity_id, disabled=False, domain="climate", unique_id=f"{self.key.unique_id}:test"
         )
         registry = types.SimpleNamespace(async_get=lambda entity_id: entry)
         with (
@@ -1049,7 +1081,7 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
                 gateway_module.er, "async_entries_for_config_entry", return_value=[entry]
             ),
             patch.object(
-                gateway_module.restore_state, "async_get", return_value=store
+                functions_module.restore_state, "async_get", return_value=store
             ) as get_store,
         ):
             await self.gateway.async_get_entity_registry()
@@ -1068,6 +1100,26 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.gateway.is_device_state_confirmed(self.key))
         self.assertFalse(self.gateway.is_device_available(self.key))
         return device
+
+    async def test_restored_ventilation_discovery(self):
+        for modes in (None, [], ["unknown"], ["air purification", "unknown", "air_purification", "auto"]):
+            self.device_storage = {} if modes is None else {"ventil_modes": modes}
+            await self._restore(types.SimpleNamespace(last_states={self.entity_id: self.stored_state}))
+            storage = self.gateway.controller._device_storage
+            if modes and modes[0] == "air purification":
+                self.assertEqual(["air_purification", "auto"], storage["ventil_modes"])
+                self.assertIsNot(modes, storage["ventil_modes"])
+                continue
+            for code in (0, 255):
+                raw = bytearray.fromhex(_REPORTS["vent_on"])
+                raw[11] = code
+                states = self.gateway.controller._handle_ventilation(PacketFrame(bytes(raw)))
+                assert states and isinstance(states[0].state, dict)
+                self.assertIsNone(states[0].state["preset_mode"])
+                self.assertNotIn("ventil_modes", storage)
+            self.gateway.controller.feed(bytes.fromhex(_REPORTS["vent_on"]))
+            self.assertEqual(["ventilation", "auto"], storage["ventil_modes"])
+            self.assertTrue(storage["ventil_feature"])
 
     async def test_modern_accessor_without_legacy_store(self):
         accessor = Mock(return_value=self.stored_state)
@@ -1145,8 +1197,8 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
         for stored_state in (
             None,
             types.SimpleNamespace(extra_data=None),
-            types.SimpleNamespace(extra_data=types.SimpleNamespace(as_dict=dict)),
-            types.SimpleNamespace(extra_data=types.SimpleNamespace(
+            types.SimpleNamespace(last_seen=1, extra_data=types.SimpleNamespace(as_dict=dict)),
+            types.SimpleNamespace(last_seen=1, extra_data=types.SimpleNamespace(
                 as_dict=lambda: {"packet": "", "device_storage": self.device_storage}
             )),
         ):
@@ -1155,7 +1207,7 @@ class RestoreStateAccessorTests(unittest.IsolatedAsyncioTestCase):
                     async_get_stored_state=Mock(return_value=stored_state)
                 ))
                 self.assertIsNone(self.gateway.registry.get(self.key))
-                self.assertEqual({}, self.gateway.controller._device_storage)
+                self.assertEqual(self.device_storage if stored_state and stored_state.extra_data and stored_state.extra_data.as_dict() else {}, self.gateway.controller._device_storage)
                 self.assertFalse(self.gateway.is_device_state_confirmed(self.key))
 
 
@@ -1165,7 +1217,7 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         gateway_module.AsyncConnection = _FakeConnection
         self.gateway = KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True, data=_CONVERTED),
+            offline_entry(data=_CONVERTED),
             "test", 1,
         )
         self.gateway.entry.data = types.MappingProxyType(_CONVERTED)
@@ -1261,7 +1313,7 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.controller._dispatch_packet(_thermostat_frame(target, 20, room=room).raw)
 
     async def _restore_entity_entries(self, entries, last_states=None) -> None:
-        self.gateway.entry = create_autospec(ConfigEntry, instance=True, entry_id="entry", data=_CONVERTED)
+        self.gateway.entry = offline_entry(entry_id="entry", data=_CONVERTED)
         registry = types.SimpleNamespace()
         restore_store = types.SimpleNamespace(last_states=last_states or {})
         with (
@@ -1272,7 +1324,7 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
                 return_value=entries,
             ),
             patch.object(
-                gateway_module.restore_state,
+                functions_module.restore_state,
                 "async_get",
                 return_value=restore_store,
             ),
@@ -1656,36 +1708,40 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         oversized_room = types.SimpleNamespace(
             entity_id="climate.oversized_room",
             unique_id=f"5-{'9' * 5000}_0-0:test",
+            disabled=False,
         )
         valid = [
             types.SimpleNamespace(
                 entity_id="climate.living",
                 unique_id="5-0_0-0:test",
+                disabled=False,
             ),
             types.SimpleNamespace(
                 entity_id="climate.thermostat_1",
                 unique_id="5-1_0-0:test",
+                disabled=False,
             ),
             types.SimpleNamespace(
                 entity_id="climate.thermostat_3",
                 unique_id="5-3_0-0:test:host",
+                disabled=False,
             ),
         ]
         invalid = [
             oversized_room,
-            types.SimpleNamespace(entity_id="switch.other", unique_id="5-2_0-0:test"),
-            types.SimpleNamespace(entity_id="climate.broadcast", unique_id="5-255_0-0:test"),
-            types.SimpleNamespace(entity_id="climate.leading_zero", unique_id="5-02_0-0:test"),
-            types.SimpleNamespace(entity_id="climate.device", unique_id="4-2_0-0:test"),
-            types.SimpleNamespace(entity_id="climate.index", unique_id="5-2_1-0:test"),
-            types.SimpleNamespace(entity_id="climate.subtype", unique_id="5-2_0-1:test"),
-            types.SimpleNamespace(entity_id="climate.alias", unique_id="5-2_0-0-extra:test"),
-            types.SimpleNamespace(entity_id="climate.nondigit", unique_id="5-x_0-0:test"),
-            types.SimpleNamespace(entity_id="climate.no_host", unique_id="5-2_0-0"),
-            types.SimpleNamespace(entity_id="climate.empty_host", unique_id="5-2_0-0:"),
-            types.SimpleNamespace(entity_id="malformed", unique_id="5-2_0-0:test"),
-            types.SimpleNamespace(entity_id=None, unique_id="5-2_0-0:test"),
-            types.SimpleNamespace(entity_id="climate.none", unique_id=None),
+            types.SimpleNamespace(disabled=False, entity_id="switch.other", unique_id="5-2_0-0:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.broadcast", unique_id="5-255_0-0:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.leading_zero", unique_id="5-02_0-0:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.device", unique_id="4-2_0-0:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.index", unique_id="5-2_1-0:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.subtype", unique_id="5-2_0-1:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.alias", unique_id="5-2_0-0-extra:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.nondigit", unique_id="5-x_0-0:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.no_host", unique_id="5-2_0-0"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.empty_host", unique_id="5-2_0-0:"),
+            types.SimpleNamespace(disabled=False, entity_id="malformed", unique_id="5-2_0-0:test"),
+            types.SimpleNamespace(disabled=False, entity_id=None, unique_id="5-2_0-0:test"),
+            types.SimpleNamespace(disabled=False, entity_id="climate.none", unique_id=None),
         ]
         last_states = {
             entry.entity_id: types.SimpleNamespace(extra_data=None)
@@ -1743,6 +1799,7 @@ class GatewaySafetyTests(unittest.IsolatedAsyncioTestCase):
         entry = types.SimpleNamespace(
             entity_id="climate.thermostat_2",
             unique_id="5-2_0-0:test",
+            disabled=False,
         )
         await self._restore_entity_entries(
             [entry],
@@ -2350,14 +2407,58 @@ class EntityActionSafetyTests(unittest.IsolatedAsyncioTestCase):
             (KocomFan, DeviceType.VENTILATION, Platform.FAN, "async_set_preset_mode", {"preset_mode": "sleep"}),
         )
 
-    async def test_fan_turn_on_accepts_ha_arguments_and_legacy_speed_keyword(self):
+    async def test_valve_is_close_only(self):
+        gateway = self._gateway(True)
+        device = self._device(DeviceType.GASVALVE, Platform.VALVE)
+        valve = KocomValve(gateway, device)
+        self.assertEqual("gas", valve._attr_device_class)
+        self.assertFalse(valve._attr_reports_position)
+        self.assertEqual(2, valve._attr_supported_features)
+        for state, closed in ((False, True), (True, False), (None, None)):
+            device.state = state
+            self.assertIs(closed, valve.is_closed)
+        await valve.async_close_valve()
+        gateway.async_send_action.assert_awaited_once_with(device.key, "close_valve")
+
+    async def test_ac_mode_with_temperature(self):
+        gateway = self._gateway(True)
+        device = self._device(DeviceType.AIRCONDITIONER, Platform.CLIMATE)
+        device.attribute["hvac_modes"] = ["cool", "off", "dry"]
+        ac = KocomClimate(gateway, device)
+        for mode in ("heat", "dry"):
+            with self.assertRaises(ServiceValidationError):
+                await ac.async_set_temperature(hvac_mode=mode, temperature=21)
+        gateway.async_send_action.assert_not_awaited()
+        await ac.async_set_temperature(hvac_mode="cool", temperature=21)
+        gateway.async_send_action.assert_awaited_once_with(device.key, "set_temperature", target_temp=21)
+        gateway.async_send_action.reset_mock()
+        await ac.async_set_temperature(hvac_mode="off", temperature=21)
+        gateway.async_send_action.assert_awaited_once_with(device.key, "set_hvac", hvac_mode="off")
+        gateway.async_send_action.reset_mock()
+        await ac.async_set_temperature(hvac_mode="dry")
+        gateway.async_send_action.assert_awaited_once_with(device.key, "set_hvac", hvac_mode="dry")
+
+    def test_error_codes_remain_visible_on_diagnostics(self):
+        for kind in (DeviceType.THERMOSTAT, DeviceType.VENTILATION):
+            device = DeviceState(DeviceKey(kind, 1, 0, SubType.ERRCODE), Platform.BINARY_SENSOR,
+                                 {"extra_state": {"error_code": "02"}}, True)
+            entity = KocomBinarySensor(self._gateway(True), device)
+            self.assertEqual("diagnostic", entity._attr_entity_category)
+            self.assertEqual({"error_code": "02"}, entity.extra_state_attributes)
+
+    async def test_fan_turn_on_sends_one_command_in_priority_order(self):
         gateway = self._gateway(True)
         device = self._device(DeviceType.VENTILATION, Platform.FAN)
         fan = KocomFan(gateway, device)
         await fan.async_turn_on(50, "sleep")
-        gateway.async_send_action.assert_awaited_once_with(device.key, "turn_on")
+        gateway.async_send_action.assert_awaited_once_with(device.key, "set_preset", preset_mode="sleep")
         gateway.async_send_action.reset_mock()
-        await fan.async_turn_on(speed="low", percentage=50, preset_mode="sleep")
+        await fan.async_turn_on(100)
+        gateway.async_send_action.assert_awaited_once_with(device.key, "set_percentage", speed=2)
+        gateway.async_send_action.reset_mock()
+        with self.assertRaises(ServiceValidationError):
+            await fan.async_turn_on(preset_mode="bad")
+        await fan.async_turn_on()
         gateway.async_send_action.assert_awaited_once_with(device.key, "turn_on")
 
     async def test_switch_light_and_fan_actions_propagate_success(self):
@@ -2431,11 +2532,12 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             events.append("forward")
 
         entry = create_autospec(ConfigEntry, instance=True,
-            entry_id="entry-id", subentries={},
+            entry_id="entry-id", subentries={}, version=2, unique_id="wallpad.local",
             data={"host": "wallpad.local", "port": 8899, "wallpad_id": "wallpad.local", "id": "wallpad.local"},
             async_on_unload=lambda callback: events.append(("unload", callback)),
         )
         hass = create_autospec(HomeAssistant, instance=True,
+            config=types.SimpleNamespace(language="ko"),
             data={},
             bus=types.SimpleNamespace(async_listen_once=lambda *_args: lambda: None),
             config_entries=types.SimpleNamespace(async_forward_entry_setups=forward),
@@ -2454,14 +2556,12 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 "config_entry_id": "entry-id",
                 "identifiers": {("kocom_wallpad", "wallpad.local")},
                 "manufacturer": "KOCOM",
-                "model": "Kocom Wallpad",
-                "name": "코콤 월패드",
+                "model": "Wallpad",
+                "translation_key": "wallpad",
             },
             parent_events[0][1],
         )
         self.assertLess(events.index(parent_events[0]), events.index("forward"))
-        self.assertEqual("코콤 월패드", parent_events[0][1]["name"])
-        self.assertNotIn("wallpad.local", parent_events[0][1]["name"])
 
     async def test_parent_registration_failure_precedes_gateway_setup(self):
         events = []
@@ -2488,11 +2588,12 @@ class SetupCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             events.append("forward")
 
         entry = create_autospec(ConfigEntry, instance=True,
-            entry_id="entry-id", subentries={},
+            entry_id="entry-id", subentries={}, version=2, unique_id="wallpad.local",
             data={"host": "wallpad.local", "port": 8899, "wallpad_id": "wallpad.local", "id": "wallpad.local"},
             async_on_unload=lambda callback: events.append(("unload", callback)),
         )
         hass = create_autospec(HomeAssistant, instance=True,
+            config=types.SimpleNamespace(language="ko"),
             data={},
             bus=types.SimpleNamespace(async_listen_once=lambda *_args: lambda: None),
             config_entries=types.SimpleNamespace(async_forward_entry_setups=forward),
@@ -2676,7 +2777,7 @@ class ChangeSourceGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
         self.gateway = KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True, data=_CONVERTED),
+            offline_entry(data=_CONVERTED),
             "test", 1,
         )
         connection = self.gateway.conn
@@ -3431,9 +3532,9 @@ class KnownParticulateReliabilityTests(unittest.IsolatedAsyncioTestCase):
         return DeviceKey(DeviceType.AIRQUALITY, room, 0, subtype)
 
     async def restore_saved(self, saved, unique_id):
-        entry = types.SimpleNamespace(entity_id="sensor.saved_pm", unique_id=unique_id)
+        entry = types.SimpleNamespace(disabled=False, entity_id="sensor.saved_pm", unique_id=unique_id)
         store = types.SimpleNamespace(async_get_stored_state=lambda entity_id: types.SimpleNamespace(
-            extra_data=types.SimpleNamespace(as_dict=lambda: saved)
+            last_seen=1, extra_data=types.SimpleNamespace(as_dict=lambda: saved)
         ))
         with patch.object(gateway_module, "AsyncConnection", _FakeConnection):
             fresh = KocomGateway(self.gateway.hass, self.gateway.entry, "test", 1)
@@ -3441,7 +3542,7 @@ class KnownParticulateReliabilityTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(gateway_module.er, "async_get", return_value=types.SimpleNamespace(async_get=lambda entity_id: entry)),
             patch.object(gateway_module.er, "async_entries_for_config_entry", return_value=[entry]),
-            patch.object(gateway_module.restore_state, "async_get", return_value=store),
+            patch.object(functions_module.restore_state, "async_get", return_value=store),
         ):
             await fresh.async_get_entity_registry()
         return fresh
@@ -3673,36 +3774,38 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.gateway.controller.feed(packet)
         source = self.gateway.registry.get(self.key)
         assert source is not None
-        entity = KocomSwitch(self.gateway, source)
+        entity = KocomButton(self.gateway, source)
         saved = entity.extra_restore_state_data
         assert isinstance(saved, dict)
         with patch.object(gateway_module, "AsyncConnection", _FakeConnection):
             fresh = KocomGateway(self.gateway.hass, self.gateway.entry, "test", 1)
-        entry = types.SimpleNamespace(entity_id="switch.elevator", unique_id=entity.unique_id)
+        entry = types.SimpleNamespace(disabled=False, entity_id="button.elevator", unique_id=entity.unique_id)
         registry = types.SimpleNamespace(async_get=lambda _id: entry)
         store = types.SimpleNamespace(async_get_stored_state=lambda _id: types.SimpleNamespace(
-            extra_data=types.SimpleNamespace(as_dict=lambda: saved)
+            last_seen=1, extra_data=types.SimpleNamespace(as_dict=lambda: saved)
         ))
         with (
             patch.object(gateway_module.er, "async_get", return_value=registry),
             patch.object(gateway_module.er, "async_entries_for_config_entry", return_value=[entry]),
-            patch.object(gateway_module.restore_state, "async_get", return_value=store),
+            patch.object(functions_module.restore_state, "async_get", return_value=store),
         ):
             await fresh.async_get_entity_registry()
         restored = self.device(fresh, self.key)
         assert restored is not None
-        self.assertEqual(entity.unique_id, KocomSwitch(fresh, restored).unique_id)
-        self.assertEqual(saved, KocomSwitch(fresh, restored).extra_restore_state_data)
+        self.assertEqual(entity.unique_id, KocomButton(fresh, restored).unique_id)
+        self.assertEqual(saved, KocomButton(fresh, restored).extra_restore_state_data)
         self.assertFalse(fresh.is_device_state_confirmed(self.key))
         self.assertTrue(fresh._tx_queue.empty())
         return fresh
 
     poll = bytes.fromhex("aa5530bc0044000100010300000000000000350d0d")
+    call = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.CALL)
     direction = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.DIRECTION)
     floor = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.FLOOR)
 
-    def assert_call(self, active: bool, direction: str):
+    def assert_call(self, active: bool, direction: str | None):
         self.assertIs(active, self.device(self.gateway, self.key).state)
+        self.assertIs(active, self.device(self.gateway, self.call).state)
         self.assertEqual(direction, self.device(self.gateway, self.direction).state)
 
     async def test_interleaved_elevator_reports_and_polls(self):
@@ -3738,7 +3841,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_poll_expiry_is_restorable_and_cannot_confirm_call(self):
         gateway = self.gateway
-        _, predicate, _ = gateway.controller.generate_command(self.key, "turn_on")
+        _, predicate, _ = gateway.controller.generate_command(self.key, "press")
         waiter = gateway._register_confirmation(self.key, predicate)
         gateway.controller.feed(self.poll)
         self.assert_call(True, "called")
@@ -3752,7 +3855,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         timer, _ = gateway._elevator_call_polls[0]
         self.assertAlmostEqual(3, timer.when() - before, delta=0.1)
         await asyncio.sleep(3.05)
-        self.assert_call(False, "unknown")
+        self.assert_call(False, None)
         self.assertFalse(gateway._elevator_call_polls)
         for key in (self.key, self.direction):
             self.assertEqual(last, self.device(gateway, key)._packet)
@@ -3760,11 +3863,11 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         gateway._resolve_pending(False)
         fresh = await self.restore_saved(None)
         self.assertFalse(fresh._elevator_call_polls)
-        switch = KocomSwitch(fresh, self.device(fresh, self.key))
-        self.assertTrue(switch.available)
-        self.assertIsNone(switch.is_on)
+        button = KocomButton(fresh, self.device(fresh, self.key))
+        self.assertTrue(button.available)
+        self.assertIsNone(KocomBinarySensor(fresh, self.device(fresh, self.call)).is_on)
         with patch.object(fresh, "async_send_action", return_value=True) as send:
-            await switch.async_turn_on()
+            await button.async_press()
             send.assert_awaited_once()
 
     async def test_poll_cancellation_on_connection_changes_and_stop(self):
@@ -3831,7 +3934,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         return self.altered(bytes.fromhex("aa5530bc0054004400010000000000000000000d0d"),
                             b8=room, b10=direction, b11=floor)
 
-    def assert_panel(self, active: bool, direction: str, floor: str | None):
+    def assert_panel(self, active: bool, direction: str | None, floor: str | None):
         self.assert_call(active, direction)
         device = self.gateway.registry.get(self.floor)
         self.assertEqual(floor, device.state if device is not None else None)
@@ -3858,7 +3961,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     feed(self.altered(self.panel_call, b3=0xDC, b10=direction))
                     self.assert_panel(*expected)
         self.assertFalse(self.gateway._elevator_call_polls)
-        self.assertEqual({"9-0_0-0", "9-0_0-1", "9-0_0-2"},
+        self.assertEqual({"9-0_0-0", "9-0_0-1", "9-0_0-2", "9-0_0-12"},
                          {device.key.unique_id for device in self.gateway.registry._states.values()})
         self.assertEqual([], self.connection.sent)
 
@@ -3882,18 +3985,37 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({}, self.gateway.registry._states, packet.hex())
             self.assertFalse(self.gateway._elevator_call_polls)
         # Ignored frames do not select the panel call either.
-        self.assertEqual(self.request, self.gateway.controller.generate_command(self.key, "turn_on")[0])
+        self.assertEqual(self.request, self.gateway.controller.generate_command(self.key, "press")[0])
+
+    async def test_unmapped_panel_direction_preserves_wallpad_call(self):
+        controller = self.gateway.controller
+        controller.feed(self.poll)
+        self.assert_call(True, "called")
+        timer, _ = self.gateway._elevator_call_polls[0]
+        controller.feed(self.panel_report(4, 9))
+        self.assert_call(True, "called")
+        self.assertFalse(timer.cancelled())
+        self.assertEqual([], controller._device_storage["panel_elevators"])
+        self.assertEqual(self.request, controller.generate_command(self.key, "press")[0])
+
+    async def test_unmapped_direction_and_zero_floor(self):
+        self.gateway.controller.feed(self.altered(self.arrival, b10=255, b11=0))
+        entity = KocomSensor(self.gateway, self.device(self.gateway, self.direction))
+        self.assertIsNone(entity.native_value)
+        self.assertEqual("enum", entity.device_class)
+        self.assertEqual(["idle", "upward", "downward", "arrival", "called"], entity.options)
+        self.assertIsNone(self.gateway.registry.get(self.floor))
 
     async def test_panel_floor_and_idle_states(self):
         feed = self.gateway.controller.feed
         feed(self.panel_report(0, 0x00))
         self.assert_panel(False, "idle", None)
         self.assertFalse(self.gateway._elevator_call_polls)
-        for floor, shown in ((0x82, "B2"), (0x00, "B2"), (0x7F, "127"), (0x90, "144"), (0x0C, "12")):
+        for floor, shown in ((0x82, "B2"), (0x00, None), (0x7F, "127"), (0x90, "144"), (0x0C, "12")):
             feed(self.panel_report(1, floor))
             self.assert_panel(True, "downward", shown)
         feed(self.panel_ack)
-        self.assert_panel(True, "called", "12")
+        self.assert_panel(True, "called", None)
         # A call shown in an earlier connection does not hold an idle report.
         self.gateway._live_device_keys.clear()
         feed(self.panel_report(0, 0x0C))
@@ -3909,9 +4031,9 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     gateway.controller.feed(frame)
                 self.assertIs(True, self.device(gateway, self.key).state)
                 await asyncio.sleep(0.1)
-                self.assert_call(False, "unknown")
+                self.assert_call(False, None)
                 self.assertFalse(gateway._elevator_call_polls)
-            self.assert_panel(False, "unknown", "8")
+            self.assert_panel(False, None, "8")
         gateway.controller.feed(self.panel_ack)
         for frame in (self.panel_ack, self.panel_report(0, 8), self.panel_report(2, 8), self.panel_report(2, 8)):
             previous, _ = gateway._elevator_call_polls[0]
@@ -3956,7 +4078,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             (self.poll, self.request),
         ):
             controller.feed(frame)
-            self.assertEqual(expected, controller.generate_command(self.key, "turn_on")[0], frame.hex())
+            self.assertEqual(expected, controller.generate_command(self.key, "press")[0], frame.hex())
 
     async def test_elevator_line_controls_call_and_confirmation_only(self):
         controller = self.gateway.controller
@@ -3971,7 +4093,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.gateway.elevator_line = line
                 controller.feed(received)
                 self.assert_panel(False, "arrival", "8" if received == panel_arrival else "12")
-                packet, confirm, _ = controller.generate_command(self.key, "turn_on")
+                packet, confirm, _ = controller.generate_command(self.key, "press")
                 self.assertEqual(self.panel_call if panel else self.request, packet)
                 for frame, accepted in ((self.panel_ack, panel), (self.arrival, not panel)):
                     controller.feed(frame)
@@ -3983,9 +4105,9 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         controller.feed(self.panel_report(2, 8, room=1))
         self.assertIs(True, self.device(self.gateway, key).state)
         self.assertIsNone(self.gateway.registry.get(self.key))
-        packet, predicate, _ = controller.generate_command(key, "turn_on")
+        packet, predicate, _ = controller.generate_command(key, "press")
         self.assertEqual(self.altered(self.request, b8=1), packet)
-        device = DeviceState(key, Platform.SWITCH, {}, False)
+        device = DeviceState(key, Platform.BUTTON, {}, False)
         device._packet = self.altered(self.arrival, b8=1)
         self.assertTrue(predicate(device))
 
@@ -3993,8 +4115,8 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         for packet in (self.panel_ack, self.panel_report(2, 8), self.panel_report(3, 8)):
             fresh = await self.restore_saved(packet)
             self.assertFalse(fresh._elevator_call_polls)
-            self.assertIsNone(KocomSwitch(fresh, self.device(fresh, self.key)).is_on)
-            call, predicate, _ = fresh.controller.generate_command(self.key, "turn_on")
+            self.assertIsNone(KocomBinarySensor(fresh, self.device(fresh, self.call)).is_on)
+            call, predicate, _ = fresh.controller.generate_command(self.key, "press")
             self.assertEqual(self.panel_call, call)
             waiter = fresh._register_confirmation(self.key, predicate)
             with patch.object(fresh, "_restore_mode", True):
@@ -4013,27 +4135,27 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(reply=reply and reply.hex()), patch.object(gateway_module, "SEND_RETRY_MAX", 1):
                 self.gateway.controller.feed(self.panel_ack)
                 self.connection.on_send = lambda _packet, reply=reply: self.gateway.controller.feed(reply or b"")
-                self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+                self.assertFalse(await self.gateway.async_send_action(self.key, "press"))
         self.gateway.controller.feed(self.panel_report(3, 8))
         self.connection.sent.clear()
         self.connection.on_send = None
-        self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+        self.assertFalse(await self.gateway.async_send_action(self.key, "press"))
         self.assertEqual([self.altered(self.panel_call, b3=sequence) for sequence in (0xBC, 0xBD, 0xBE)],
                          self.connection.sent)
         for sequence in (0xDC, 0xDD, 0xDE, 0xDF):
             self.connection.on_send = lambda _packet, sequence=sequence: self.gateway.controller.feed(
                 self.altered(self.panel_ack, b3=sequence))
-            self.assertTrue(await self.gateway.async_send_action(self.key, "turn_on"))
+            self.assertTrue(await self.gateway.async_send_action(self.key, "press"))
             self.assertEqual(self.panel_call, self.connection.sent[-1])
 
     async def test_panel_expiry_of_an_acknowledgement_cannot_confirm_a_pending_call(self):
         gateway = self.gateway
         with patch.object(gateway_module, "ELEVATOR_CALL_POLL_TIMEOUT_SEC", 0.02):
             gateway.controller.feed(self.panel_ack)
-        _, predicate, _ = gateway.controller.generate_command(self.key, "turn_on")
+        _, predicate, _ = gateway.controller.generate_command(self.key, "press")
         waiter = gateway._register_confirmation(self.key, predicate)
         await asyncio.sleep(0.06)
-        self.assert_call(False, "unknown")
+        self.assert_call(False, None)
         self.assertEqual(self.panel_ack, self.device(gateway, self.key)._packet)
         self.assertFalse(waiter.future.done())
         gateway.controller.feed(self.panel_ack)
@@ -4056,18 +4178,8 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.controller.feed(self.arrival)
         device = self.gateway.registry.get(self.key)
         assert device is not None
-        entity = KocomSwitch(self.gateway, device)
-        for connected in (True, False):
-            self.connection.connected = connected
-            with (
-                patch.object(self.gateway, "async_send_action", new=AsyncMock(return_value=True)) as send,
-                self.assertRaises(HomeAssistantError) as error,
-            ):
-                await entity.async_turn_off()
-            self.assertEqual("엘리베이터는 호출만 지원하며 호출을 취소할 수 없습니다", str(error.exception))
-            send.assert_not_awaited()
-        self.connection.connected = True
-        for action in ("turn_off", "toggle", "status_query"):
+        self.assertFalse(hasattr(KocomButton(self.gateway, device), "async_turn_off"))
+        for action in ("turn_on", "turn_off", "toggle", "status_query"):
             with self.subTest(action=action):
                 with self.assertRaises(ValueError):
                     self.gateway.controller.generate_command(self.key, action)
@@ -4079,7 +4191,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.connection.sent)
 
     def test_elevator_call_frame_and_checksum_remain_exact(self):
-        packet, _predicate, _timeout = self.gateway.controller.generate_command(self.key, "turn_on")
+        packet, _predicate, _timeout = self.gateway.controller.generate_command(self.key, "press")
         self.assertEqual(self.request, packet)
         self.assertEqual(sum(packet[2:18]) % 256, packet[18])
 
@@ -4093,20 +4205,21 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 gateway._sync_connection_availability()
                 self.connection.connected = True
                 gateway._sync_connection_availability()
-            for device in gateway.registry.all_by_platform(Platform.SWITCH) + gateway.registry.all_by_platform(Platform.SENSOR):
-                entity = KocomSwitch(gateway, device) if device.platform == Platform.SWITCH else KocomSensor(gateway, device)
+            self.assertTrue(KocomButton(gateway, self.device(gateway, self.key)).available)
+            for device in gateway.registry.all_by_platform(Platform.BINARY_SENSOR) + gateway.registry.all_by_platform(Platform.SENSOR):
+                entity = KocomBinarySensor(gateway, device) if device.platform == Platform.BINARY_SENSOR else KocomSensor(gateway, device)
                 self.assertTrue(entity.available)
-                self.assertIsNone(entity.is_on if isinstance(entity, KocomSwitch) else entity.native_value)
+                self.assertIsNone(entity.is_on if isinstance(entity, KocomBinarySensor) else entity.native_value)
             self.assertIs(False, self.device(gateway, self.key).state)
         fresh.controller.feed(self.arrival)
         direction = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.DIRECTION)
         fresh._live_device_keys.remove(direction.key)
-        self.assertIs(False, KocomSwitch(fresh, self.device(fresh, self.key)).is_on)
+        self.assertIs(False, KocomBinarySensor(fresh, self.device(fresh, self.call)).is_on)
         self.assertIsNone(KocomSensor(fresh, self.device(fresh, direction)).native_value)
 
     async def test_legacy_saved_call_request_restores_without_live_confirmation(self):
         fresh = await self.restore_saved(self.request)
-        self.assertIsNone(KocomSwitch(fresh, self.device(fresh, self.key)).is_on)
+        self.assertIsNone(KocomBinarySensor(fresh, self.device(fresh, self.call)).is_on)
         fresh.controller.feed(self.request)
         self.assertFalse(fresh.is_device_state_confirmed(self.key))
         fresh._task_sender = asyncio.create_task(fresh._sender_loop())
@@ -4114,7 +4227,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         assert isinstance(connection, _FakeConnection)
         connection.on_send = lambda _packet: fresh.controller.feed(self.arrival)
         try:
-            self.assertTrue(await fresh.async_send_action(self.key, "turn_on"))
+            self.assertTrue(await fresh.async_send_action(self.key, "press"))
             self.assertEqual([self.request], connection.sent)
         finally:
             await fresh.async_stop()
@@ -4146,26 +4259,26 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.gateway.controller.feed(bytes(ack))
 
         self.connection.on_send = reply
-        self.assertTrue(await self.gateway.async_send_action(self.key, "turn_on"))
+        self.assertTrue(await self.gateway.async_send_action(self.key, "press"))
         self.assertEqual([0xBC, 0xBD], [packet[3] for packet in self.connection.sent])
         self.assertEqual(self.request[4:18], self.connection.sent[1][4:18])
         self.assertEqual(self.request[18] + 1, self.connection.sent[1][18])
 
-    async def test_fresh_arrival_confirms_call_while_switch_remains_off(self):
+    async def test_fresh_arrival_confirms_press_while_call_remains_off(self):
         self.gateway.controller.feed(self.arrival)
         self.start()
         self.connection.on_send = lambda _packet: self.gateway.controller.feed(self.arrival)
-        self.assertTrue(await self.gateway.async_send_action(self.key, "turn_on"))
+        self.assertTrue(await self.gateway.async_send_action(self.key, "press"))
         self.assertEqual([self.request], self.connection.sent)
-        self.assertEqual([False, "arrival", "12"], [
+        self.assertEqual([False, False, "arrival", "12"], [
             self.device(self.gateway, DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype)).state
-            for subtype in (SubType.NONE, SubType.DIRECTION, SubType.FLOOR)
+            for subtype in (SubType.NONE, SubType.CALL, SubType.DIRECTION, SubType.FLOOR)
         ])
-        self.assertIs(False, KocomSwitch(self.gateway, self.device(self.gateway, self.key)).is_on)
+        self.assertIs(False, KocomBinarySensor(self.gateway, self.device(self.gateway, self.call)).is_on)
 
     async def test_elevator_call_rejects_cached_idle_foreign_and_malformed_confirmation(self):
-        _packet, predicate, _timeout = self.gateway.controller.generate_command(self.key, "turn_on")
-        device = DeviceState(self.key, Platform.SWITCH, {}, True)
+        _packet, predicate, _timeout = self.gateway.controller.generate_command(self.key, "press")
+        device = DeviceState(self.key, Platform.BUTTON, {}, True)
         self.assertFalse(predicate(device))
         negatives = [b"", b"bad", self.request]
         mirrored = bytearray(self.arrival)
@@ -4191,13 +4304,13 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.controller.feed(self.arrival)
         self.start()
         with patch.object(gateway_module, "SEND_RETRY_MAX", 1):
-            self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+            self.assertFalse(await self.gateway.async_send_action(self.key, "press"))
             self.connection.on_send = lambda _packet: self.gateway.controller.feed(self.request)
-            self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+            self.assertFalse(await self.gateway.async_send_action(self.key, "press"))
             self.gateway._restore_mode = True
             self.connection.on_send = lambda _packet: self.gateway.controller.feed(self.arrival)
             try:
-                self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+                self.assertFalse(await self.gateway.async_send_action(self.key, "press"))
             finally:
                 self.gateway._restore_mode = False
         reports = [bytes.fromhex(_REPORTS["elevator_down"]), self.arrival]
@@ -4213,14 +4326,14 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 reports.append(bytes(called))
         for packet in reports:
             self.connection.on_send = lambda _request, packet=packet: self.gateway.controller.feed(packet)
-            self.assertTrue(await self.gateway.async_send_action(self.key, "turn_on"))
+            self.assertTrue(await self.gateway.async_send_action(self.key, "press"))
 
     async def test_elevator_call_cancellation_retry_stop_and_epoch_guards(self):
         self.start()
         self.connection.idle = False
         entered, release, paused = self.pause(0.01)
         with paused:
-            caller = asyncio.create_task(self.gateway.async_send_action(self.key, "turn_on"))
+            caller = asyncio.create_task(self.gateway.async_send_action(self.key, "press"))
             await asyncio.wait_for(entered.wait(), 0.5)
             caller.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -4231,7 +4344,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.connection.idle = True
         entered, release, paused = self.pause(0.001)
         with paused:
-            caller = asyncio.create_task(self.gateway.async_send_action(self.key, "turn_on"))
+            caller = asyncio.create_task(self.gateway.async_send_action(self.key, "press"))
             await asyncio.wait_for(entered.wait(), 0.5)
             caller.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -4247,7 +4360,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.connection.on_send = failed_send
         with patch.object(gateway_module, "SEND_RETRY_MAX", 1):
-            self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+            self.assertFalse(await self.gateway.async_send_action(self.key, "press"))
         self.assertEqual([], self.gateway._pendings)
         self.connection.sent.clear()
         def reconnect_with_arrival(_packet):
@@ -4258,10 +4371,10 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.gateway.controller.feed(self.arrival)
 
         self.connection.on_send = reconnect_with_arrival
-        self.assertFalse(await self.gateway.async_send_action(self.key, "turn_on"))
+        self.assertFalse(await self.gateway.async_send_action(self.key, "press"))
         self.assertTrue(self.gateway.is_device_state_confirmed(self.key))
         self.connection.on_send = None
-        caller = asyncio.create_task(self.gateway.async_send_action(self.key, "turn_on"))
+        caller = asyncio.create_task(self.gateway.async_send_action(self.key, "press"))
         await self._wait_for_sent(2)
         await self.gateway.async_stop()
         self.assertFalse(await caller)
@@ -4273,16 +4386,16 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_control_service_errors_and_transport_logs_are_korean(self):
         self.gateway.controller.feed(self.arrival)
-        entity = KocomSwitch(self.gateway, self.device(self.gateway, self.key))
+        entity = KocomButton(self.gateway, self.device(self.gateway, self.key))
         self.connection.connected = False
         with self.assertRaises(HomeAssistantError) as unavailable:
-            await entity.async_turn_on()
-        self.assertIn("연결", str(unavailable.exception))
+            await entity.async_press()
+        self.assertEqual("not_connected", unavailable.exception.translation_key)
         self.connection.connected = True
         with patch.object(self.gateway, "async_send_action", new=AsyncMock(return_value=False)):
             with self.assertRaises(HomeAssistantError) as failed:
-                await entity.async_turn_on()
-            self.assertIn("실패", str(failed.exception))
+                await entity.async_press()
+            self.assertEqual("command_failed", failed.exception.translation_key)
         connection = AsyncConnection("/test-only", None)
         with (
             patch("serialx.open_serial_connection", new=AsyncMock(side_effect=OSError("diagnostic-token"))),
@@ -4357,7 +4470,7 @@ class SerialOpenRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
 
         gateway = KocomGateway(create_autospec(HomeAssistant, instance=True),
-                               create_autospec(ConfigEntry, instance=True, data=_CONVERTED), "/test-only", None)
+                               offline_entry(data=_CONVERTED), "/test-only", None)
         with patch("serialx.open_serial_connection", side_effect=blocked):
             gateway._task_reader = asyncio.create_task(gateway._read_loop())
             await asyncio.wait_for(entered.wait(), 0.5)
@@ -4421,7 +4534,7 @@ class SerialExceptionRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_connection_closed()
 
     def start_sender(self, **entry_data: bool) -> tuple[KocomGateway, asyncio.Task]:
-        entry = create_autospec(ConfigEntry, instance=True, data=types.MappingProxyType(entry_data))
+        entry = offline_entry(data=types.MappingProxyType(entry_data))
         gateway = KocomGateway(create_autospec(HomeAssistant, instance=True), entry, "/test-only", None)
         carry_rooms(gateway)
         gateway.conn = self.connection

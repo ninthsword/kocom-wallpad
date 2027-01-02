@@ -8,12 +8,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import create_autospec, patch
 
-from test_control_path_safety import _FakeConnection, carry_rooms
+from test_control_path_safety import _FakeConnection, carry_rooms, offline_entry
 from test_thermostat_bus import _LIGHT, _frame, _room
 
 # isort: split
 from homeassistant.components.climate.const import PRESET_AWAY
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
@@ -35,7 +34,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
     def _start_gateway(self, **data: object) -> None:
         self.gateway = gateway.KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True, data=data),
+            offline_entry(data=data),
             "test", 1,
         )
         carry_rooms(self.gateway)
@@ -115,7 +114,7 @@ class ThermostatExchangeTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(data=data):
                 instance = gateway.KocomGateway(
-                    self.gateway.hass, create_autospec(ConfigEntry, instance=True, data=data), "test", 1
+                    self.gateway.hass, offline_entry(data=data), "test", 1
                 )
                 self.assertEqual(waits, (instance.ack_wait, instance.report_wait))
 

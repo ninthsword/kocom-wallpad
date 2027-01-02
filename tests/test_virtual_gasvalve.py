@@ -112,7 +112,7 @@ class VirtualGasValveTests(unittest.IsolatedAsyncioTestCase):
         return unsubscribe
 
     def _start(self, data: dict[str, object], host: str = "test") -> gateway.KocomGateway:
-        entry = SimpleNamespace(data=data, entry_id=host)
+        entry = SimpleNamespace(data=data, entry_id=host, async_create_background_task=offline.background_task)
         started = gateway.KocomGateway(cast(Any, self.hass), cast(Any, entry), host, 1)
         started._task_sender = asyncio.create_task(started._sender_loop())
         # The same order as async_start: the valve starts before the connection is synced.

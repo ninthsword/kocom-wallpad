@@ -6,21 +6,22 @@ from typing import Any
 
 from homeassistant.components.light import LightEntity
 from homeassistant.components.light.const import ColorMode
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import running_converters
+from . import KocomConfigEntry, running_converters
 from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
 
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry, 
-    async_add_entities: AddEntitiesCallback
+    entry: KocomConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     """Set up Kocom light platform."""
     setup_entities(running_converters(hass, entry), Platform.LIGHT, KocomLight, async_add_entities)
@@ -44,7 +45,7 @@ class KocomLight(KocomBaseEntity, LightEntity):  # pyright: ignore[reportIncompa
         return self._device.state
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._async_send_or_raise("조명 켜기", "turn_on")
+        await self._async_send_or_raise("turn_on")
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._async_send_or_raise("조명 끄기", "turn_off")
+        await self._async_send_or_raise("turn_off")

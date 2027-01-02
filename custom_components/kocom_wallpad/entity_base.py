@@ -7,11 +7,13 @@ from functools import partial
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorEntityDescription
+from homeassistant.components.button import ButtonEntityDescription
 from homeassistant.components.climate import ClimateEntityDescription
 from homeassistant.components.fan import FanEntityDescription
 from homeassistant.components.light import LightEntityDescription
 from homeassistant.components.sensor import SensorEntityDescription
 from homeassistant.components.switch import SwitchEntityDescription
+from homeassistant.components.valve.entity import ValveEntityDescription
 from homeassistant.const import Platform
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
@@ -30,6 +32,8 @@ from .gateway import KocomGateway
 
 ENTITY_DESCRIPTION_MAP = {
     Platform.LIGHT: LightEntityDescription,
+    Platform.VALVE: ValveEntityDescription,
+    Platform.BUTTON: ButtonEntityDescription,
     Platform.SWITCH: SwitchEntityDescription,
     Platform.CLIMATE: ClimateEntityDescription,
     Platform.FAN: FanEntityDescription,
@@ -80,12 +84,12 @@ class KocomBaseEntity(RestoreEntity):
             translation_key=self.format_key,
             translation_placeholders={"id": self.format_translation_placeholders}
         )
-        identifier, name = FUNCTIONS[device.key.device_type]
+        identifier, device_key = FUNCTIONS[device.key.device_type]
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, identifier)},
-            manufacturer="KOCOM Co., Ltd",
-            model="Smart Wallpad",
-            name=name,
+            manufacturer="KOCOM",
+            model="Wallpad",
+            translation_key=device_key,
             via_device_id=self.gateway.device_registry_id,
         )
         
@@ -169,7 +173,6 @@ class KocomBaseEntity(RestoreEntity):
 
     async def _async_send_or_raise(
         self,
-        description: str,
         action: str,
         *,
         context: object | None = None,
@@ -177,7 +180,7 @@ class KocomBaseEntity(RestoreEntity):
     ) -> None:
         """Send an action and surface transport/confirmation failures to HA."""
         if not self.available:
-            raise HomeAssistantError("코콤 월패드에 연결할 수 없습니다")
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="not_connected")
         if context is None:
             sent = await self.gateway.async_send_action(self._device.key, action, **args)
         else:
@@ -185,7 +188,7 @@ class KocomBaseEntity(RestoreEntity):
                 self._device.key, action, context=context, **args
             )
         if not sent:
-            raise HomeAssistantError(f"코콤 월패드 명령에 실패했습니다: {description}")
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="command_failed")
 
     @property
     def extra_restore_state_data(self) -> RestoredExtraData:

@@ -9,6 +9,34 @@ from pathlib import Path
 
 
 class ConfigFlowSubprocessTests(unittest.TestCase):
+    def test_translation_and_icon_schema(self):
+        import json
+        import re
+
+        root = Path(__file__).resolve().parents[1] / "custom_components" / "kocom_wallpad"
+        en, ko = (json.loads((root / "translations" / f"{lang}.json").read_text()) for lang in ("en", "ko"))
+        self.assertNotRegex(json.dumps(en, ensure_ascii=False), "[가-힣]")
+        self.assertNotIn("single_instance_allowed", en["config"]["abort"])
+        self.assertNotIn("cannot_connect", en["config"]["error"])
+
+        def compare(left, right):
+            if isinstance(left, str):
+                self.assertIsInstance(right, str)
+                return
+            self.assertEqual(left.keys(), right.keys())
+            for key, value in left.items():
+                if key == "state":
+                    self.assertTrue(all(re.fullmatch(r"[a-z0-9_-]+", state) for state in value))
+                compare(value, right[key])
+
+        compare(en, ko)
+        icons = json.loads((root / "icons.json").read_text())["entity"]
+        for platform, entities in icons.items():
+            for key, icon in entities.items():
+                translation = en["entity"][platform][key]
+                self.assertTrue(icon["default"].startswith("mdi:"))
+                self.assertEqual(set(icon.get("state", {})), set(translation.get("state", {})))
+
     def test_real_homeassistant_config_flow(self):
         result = subprocess.run(
             [sys.executable, "-B", str(Path(__file__).resolve()), "--real-ha"],
@@ -28,7 +56,7 @@ def _run_real_ha_tests():
     import json
     from tempfile import TemporaryDirectory
     from types import MappingProxyType, SimpleNamespace
-    from unittest.mock import AsyncMock, create_autospec, patch
+    from unittest.mock import AsyncMock, Mock, create_autospec, patch
 
     from homeassistant import loader
     from homeassistant.config_entries import (
@@ -37,7 +65,7 @@ def _run_real_ha_tests():
         ConfigFlowContext,
     )
     from homeassistant.core import HomeAssistant
-    from homeassistant.data_entry_flow import AbortFlow, FlowResultType, InvalidData
+    from homeassistant.data_entry_flow import FlowResultType, InvalidData
     from homeassistant.helpers import frame
     from homeassistant.util.hass_dict import HassDict
 
@@ -99,7 +127,15 @@ def _run_real_ha_tests():
             self.manager = create_autospec(ConfigEntries, instance=True)
             self.flow.hass.config_entries = self.manager
             self.flow.hass.data = HassDict()
-            self.manager.async_entry_for_domain_unique_id.return_value = None
+            self.flow.hass.config = Mock(language="ko")
+            self.flow.flow_id = "test"
+            self.manager.flow = SimpleNamespace(async_progress_by_handler=lambda domain: [])
+            titles = patch("custom_components.kocom_wallpad.config_flow.async_get_translations",
+                           new=AsyncMock(side_effect=lambda hass, lang, *args: {
+                               f"component.{DOMAIN}.title": "코콤 월패드" if lang == "ko" else "Kocom Wallpad"
+                           }))
+            titles.start()
+            self.addCleanup(titles.stop)
             self.unique_id = AsyncMock(wraps=self.flow.async_set_unique_id)
             self.flow.async_set_unique_id = self.unique_id
             progress = patch.object(self.flow, "_async_in_progress", return_value=[])
@@ -262,6 +298,13 @@ def _run_real_ha_tests():
                         **dict.fromkeys(boiler_fields), **dict.fromkeys(virtual_fields),
                     }, suggested)
 
+        async def test_entry_title_uses_configured_language(self):
+            for language, title in (("ko", "코콤 월패드"), ("en", "Kocom Wallpad")):
+                with self.subTest(language=language):
+                    self.flow.hass.config.language = language
+                    result = await self.flow.async_step_user({"host": "wallpad.example", "port": 8899})
+                    self.assertEqual(title, result.get("title"))
+
         async def test_tcp_and_serial_keep_spelling_and_identity(self):
             for host, port, expected_port in (
                 ("WallPad.Example", 1, 1),
@@ -273,23 +316,20 @@ def _run_real_ha_tests():
                 with self.subTest(host=host, port=port):
                     result = await self.flow.async_step_user({"host": host, "port": port})
                     self.assertEqual(FlowResultType.CREATE_ENTRY, result.get("type"))
-                    self.assertEqual("코콤 월패드", result.get("title"))
                     self.assertEqual({
                         "host": host, "port": expected_port, "cutoff_release_after_light": False,
                         connected_key: device_kinds,
                     }, self.created_data(result))
-                    self.unique_id.assert_awaited_with(host)
-                    self.assertEqual(host, self.flow.context.get("unique_id"))
+                    wid = (result.get("data") or {})[CONF_WALLPAD_ID]
+                    self.unique_id.assert_awaited_with(wid)
+                    self.assertEqual(wid, self.flow.context.get("unique_id"))
 
         async def test_duplicate_host_still_aborts(self):
             for host in ("WallPad.Example", "/dev/ttyUSB0"):
                 with self.subTest(host=host):
-                    self.manager.async_entry_for_domain_unique_id.return_value = SimpleNamespace(
-                        unique_id=host, source="user"
-                    )
-                    with self.assertRaises(AbortFlow) as raised:
-                        await self.flow.async_step_user({"host": host, "port": 8899})
-                    self.assertEqual("already_configured", raised.exception.reason)
+                    self.manager.async_entries.return_value = [SimpleNamespace(data={"host": host}, subentries={})]
+                    result = await self.flow.async_step_user({"host": host, "port": 8899})
+                    self.assertEqual("already_configured", result.get("reason"))
 
         async def test_initial_option_is_strict_and_retained_on_port_error(self):
             key = "cutoff_release_after_light"
@@ -317,6 +357,12 @@ def _run_real_ha_tests():
                     "invalid_ack_wait", "invalid_report_wait", "report_wait_shorter_than_ack_wait",
                 ):
                     self.assertTrue(config["error"][key])
+                if language == "en":
+                    self.assertEqual("Select at least one connected device.", config["error"]["no_connected_devices"])
+                    self.assertEqual("Settings saved.", config["abort"]["reconfigure_successful"])
+                    self.assertEqual("Entrance panel", translation["selector"][line_key]["options"]["panel"])
+                    self.assertEqual("Lights", translation["selector"][connected_key]["options"]["light"])
+                    continue
                 self.assertEqual("연결된 장치를 하나 이상 선택하세요.", config["error"]["no_connected_devices"])
                 for step in ("user", "converter", "add"):
                     field = config["step"][step]
@@ -339,6 +385,9 @@ def _run_real_ha_tests():
                 text = locale.read_text(encoding="utf-8")
                 self.assertNotIn("회선", text)
                 texts = json.loads(text)
+                states = texts["entity"]["sensor"]["elevator-direction"]["state"]
+                self.assertEqual({"idle", "upward", "downward", "arrival", "called"}, set(states))
+                self.assertEqual("도착" if language == "ko" else "Arrival", states["arrival"])
                 self.assertNotIn("config_subentries", texts)
                 config = texts["config"]
                 steps = config["step"]
@@ -351,17 +400,18 @@ def _run_real_ha_tests():
                     set(steps["converter"]["data"]),
                 )
                 self.assertLessEqual(set(steps["user"]["data_description"]), set(steps["converter"]["data_description"]))
-                self.assertEqual("변환기 이름을 입력하세요.", config["error"]["invalid_name"])
+                self.assertEqual("변환기 이름을 입력하세요." if language == "ko" else "Enter a converter name.", config["error"]["invalid_name"])
                 for key in ("entry_gone", "converter_gone", "last_converter", "not_converted", "merged", "merge_failed",
                             "merge_conflict", "already_configured"):
-                    self.assertRegex(config["abort"][key], "[가-힣]")
-                self.assertRegex(config["error"]["already_configured"], "[가-힣]")
+                    self.assertRegex(config["abort"][key], "[가-힣]" if language == "ko" else "[a-zA-Z]")
+                self.assertRegex(config["error"]["already_configured"], "[가-힣]" if language == "ko" else "[a-zA-Z]")
 
     class NativeReconfigureTests(unittest.IsolatedAsyncioTestCase):
         async def asyncSetUp(self):
             config_dir = Path(self.enterContext(TemporaryDirectory()))
             (config_dir / "custom_components").symlink_to(root / "custom_components", target_is_directory=True)
             self.hass = HomeAssistant(str(config_dir))
+            self.hass.config.language = "ko"
             self.hass.config.skip_pip = True
             loader.async_setup(self.hass)
             frame.async_setup(self.hass)
@@ -372,8 +422,8 @@ def _run_real_ha_tests():
             self.reload = self.reload_patch.start()
             self.addCleanup(self.reload_patch.stop)
             self.entry = ConfigEntry(
-                version=1, minor_version=2, domain=DOMAIN, source="user",
-                title="Original title", unique_id="WallPad.Example ",
+                version=2, minor_version=1, domain=DOMAIN, source="user",
+                title="Original title", unique_id="wallpad",
                 data={
                     "host": "WallPad.Example ", "port": 8899, "other": "retained",
                     CONF_WALLPAD_ID: "wallpad", CONF_CONVERTER_ID: "first",
@@ -393,7 +443,7 @@ def _run_real_ha_tests():
 
         def assert_identity(self):
             self.assertEqual("Original title", self.entry.title)
-            self.assertEqual("WallPad.Example ", self.entry.unique_id)
+            self.assertEqual("wallpad", self.entry.unique_id)
             self.assertEqual("WallPad.Example ", self.entry.data["host"])
             self.assertEqual(8899, self.entry.data["port"])
             self.assertEqual("retained", self.entry.data["other"])
@@ -596,12 +646,12 @@ def _run_real_ha_tests():
                 result = await self.submit(await self.open_reconfigure(), submission)
                 self.assertEqual("reconfigure_successful", result.get("reason"))
                 self.assertEqual(stored, (self.entry.data["host"], self.entry.data["port"]))
-                self.assertEqual(stored[0], self.entry.unique_id)
+                self.assertEqual("wallpad", self.entry.unique_id)
             self.assertEqual(2, self.reload.call_count)
             self.assertEqual(("wallpad", "first"), (self.entry.data[CONF_WALLPAD_ID], self.entry.data[CONF_CONVERTER_ID]))
 
         async def test_entry_that_is_not_converted_yet_is_not_changed(self):
-            self.manager.async_update_entry(self.entry, minor_version=1)
+            self.manager.async_update_entry(self.entry, version=1, minor_version=2)
             context = ConfigFlowContext(source="reconfigure", entry_id=self.entry.entry_id)
             result = await self.manager.flow.async_init(DOMAIN, context=context)
             self.assertEqual("not_converted", result.get("reason"))
@@ -1032,7 +1082,7 @@ def _run_real_ha_tests():
                 patch.object(self.manager, "async_unload_platforms", return_value=True) as unload,
             ):
                 self.assertTrue(await self.manager.async_setup(self.entry.entry_id))
-                initial = self.hass.data[DOMAIN][self.entry.entry_id]
+                initial = next(iter(self.entry.runtime_data.running.values()))
                 self.assertEqual((1.0, 5.0), (initial.ack_wait, initial.report_wait))
                 form = await self.open_reconfigure()
                 result = await self.submit(form, {self.key: True, CONF_ACK_WAIT: 1.25, CONF_REPORT_WAIT: 6.25})
@@ -1041,7 +1091,7 @@ def _run_real_ha_tests():
                 self.assertIs(True, self.entry.data[self.key])
                 self.assertEqual(1.25, self.entry.data[CONF_ACK_WAIT])
                 self.assertEqual(6.25, self.entry.data[CONF_REPORT_WAIT])
-                reloaded = self.hass.data[DOMAIN][self.entry.entry_id]
+                reloaded = next(iter(self.entry.runtime_data.running.values()))
                 self.assertIsNot(initial, reloaded)
                 self.assertEqual((1.25, 6.25), (reloaded.ack_wait, reloaded.report_wait))
                 form = await self.open_reconfigure()
@@ -1053,7 +1103,7 @@ def _run_real_ha_tests():
                 await self.hass.async_block_till_done()
                 self.assertEqual(2.0, self.entry.data[CONF_ACK_WAIT])
                 self.assertEqual(7.0, self.entry.data[CONF_REPORT_WAIT])
-                self.assertIs(reloaded, self.hass.data[DOMAIN][self.entry.entry_id])
+                self.assertIs(reloaded, next(iter(self.entry.runtime_data.running.values())))
                 self.assertEqual((1.25, 6.25), (reloaded.ack_wait, reloaded.report_wait))
             self.assert_identity()
 

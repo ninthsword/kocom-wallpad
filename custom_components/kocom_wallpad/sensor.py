@@ -7,22 +7,23 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import running_converters
+from . import KocomConfigEntry, running_converters
 from .const import DeviceType
 from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
 
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    entry: KocomConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up Kocom sensor platform."""
     setup_entities(running_converters(hass, entry), Platform.SENSOR, KocomSensor, async_add_entities)
@@ -68,3 +69,7 @@ class KocomSensor(KocomBaseEntity, SensorEntity):
     # HA declares a cached descriptor; retain dynamic property semantics.
     def native_unit_of_measurement(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         return self._device.attribute.get("unit_of_measurement", None)
+
+    @property
+    def options(self) -> list[str] | None:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return self._device.attribute.get("options")

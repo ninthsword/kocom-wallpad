@@ -13,6 +13,7 @@ from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
+    UnknownEntry,
 )
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
 from homeassistant.core import HomeAssistant
@@ -27,6 +28,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
 )
+from homeassistant.helpers.translation import async_get_translations
 
 from . import (
     async_delete_converter,
@@ -151,7 +153,7 @@ def _merge_refusal(
         # Waiting for it instead could deadlock with a merge in the other direction.
         or source.setup_lock.locked()
         or not source.state.recoverable
-        or source.minor_version < 2
+        or source.version < 2
         # The user chose what the source held when the form was sent.
         or source.data != chosen
     ):
@@ -165,6 +167,7 @@ async def _async_merge_entry(
     """Bring a separate entry's converters and registry rows into this one; return the abort reason."""
     manager = hass.config_entries
     chosen = source.data
+    await async_get_translations(hass, hass.config.language, "device", {DOMAIN})
     # Waits for a reload under way, and holds back the one below until all is moved.
     async with entry.setup_lock:
         if refusal := _merge_refusal(hass, source, entry, chosen):
@@ -419,8 +422,8 @@ class _ConverterForm:
 class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
     """Config flow for Kocom Wallpad."""
 
-    VERSION = 1
-    MINOR_VERSION = 2
+    VERSION = 2
+    MINOR_VERSION = 1
 
     _converter: str | None = None
 
@@ -431,12 +434,18 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
         schema = form.initial(user_input)
         if form.updates:
             host = form.updates[CONF_HOST]
-            await self.async_set_unique_id(host)
-            self._abort_if_unique_id_configured()
-            if is_address_configured(self.hass, host):
+            titles = await async_get_translations(self.hass, self.hass.config.language, "title", {DOMAIN})
+            title = titles.get(f"component.{DOMAIN}.title", ENTRY_TITLE)
+            wid = uuid4().hex
+            await self.async_set_unique_id(wid)
+            if is_address_configured(self.hass, host) or any(
+                flow["flow_id"] != self.flow_id and flow.get("context", {}).get("kocom_host") == host
+                for flow in self.hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+            ):
                 return self.async_abort(reason="already_configured")
-            return self.async_create_entry(title=ENTRY_TITLE, data={
-                CONF_WALLPAD_ID: uuid4().hex, CONF_CONVERTER_ID: uuid4().hex, **form.updates,
+            cast(dict[str, Any], self.context)["kocom_host"] = host
+            return self.async_create_entry(title=title, data={
+                CONF_WALLPAD_ID: wid, CONF_CONVERTER_ID: uuid4().hex, **form.updates,
             })
         if user_input is not None:
             schema = self.add_suggested_values_to_schema(schema, user_input)
@@ -444,15 +453,18 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _entry(self) -> ConfigEntry | None:
         """Return the entry being reconfigured, None when it was removed meanwhile."""
-        return self.hass.config_entries.async_get_entry(self._reconfigure_entry_id)
+        try:
+            return self._get_reconfigure_entry()
+        except UnknownEntry:
+            return None
 
-    def _separate_entries(self) -> dict[str, ConfigEntry]:
+    def _separate_entries(self, entry_id: str) -> dict[str, ConfigEntry]:
         """Return the other entries whose converters can join this one."""
         return {
             entry.entry_id: entry for entry in self.hass.config_entries.async_entries(
                 DOMAIN, include_ignore=False, include_disabled=False
             )
-            if entry.entry_id != self._reconfigure_entry_id
+            if entry.entry_id != entry_id
         }
 
     async def async_step_reconfigure(
@@ -461,7 +473,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
         """Choose a converter to edit, or how to bring in another one."""
         if (entry := self._entry()) is None:
             return self.async_abort(reason="entry_gone")
-        if entry.minor_version < 2:
+        if entry.version < 2:
             return self.async_abort(reason="not_converted")
         settings = converters(entry.data)
         if user_input is not None:
@@ -472,16 +484,21 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
                 return await self.async_step_merge()
             self._converter = choice.removeprefix(_CHOSEN)
             return await self.async_step_converter()
+        language = self.hass.config.language
+        korean = language.startswith("ko")
+        disabled = ", 비활성화됨" if korean else ", disabled"
         options = [
             SelectOptionDict(
                 value=_CHOSEN + item[CONF_CONVERTER_ID],
-                label=f"{converter_name(item, index)} ({item[CONF_HOST]}{', 비활성화됨' if is_converter_disabled(item) else ''})",
+                label=f"{converter_name(item, index, language)} ({item[CONF_HOST]}{disabled if is_converter_disabled(item) else ''})",
             )
             for index, item in enumerate(settings)
         ]
-        options.append(SelectOptionDict(value="add", label="변환기 추가"))
-        if self._separate_entries():
-            options.append(SelectOptionDict(value="merge", label="다른 설정 항목의 변환기 합치기"))
+        options.append(SelectOptionDict(value="add", label="변환기 추가" if korean else "Add converter"))
+        if self._separate_entries(entry.entry_id):
+            options.append(SelectOptionDict(
+                value="merge", label="다른 설정 항목의 변환기 합치기" if korean else "Merge converter from another entry",
+            ))
         return self.async_show_form(step_id="reconfigure", data_schema=cast(Any, vol.Schema({
             vol.Required("converter", default=options[0]["value"]): SelectSelector(
                 # Translates the two actions; a converter keeps its label.
@@ -499,7 +516,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
         data = with_converters(entry.data, settings)
         if data == entry.data:
             return self.async_abort(reason="reconfigure_successful")
-        self.hass.config_entries.async_update_entry(entry, unique_id=settings[0][CONF_HOST], data=data)
+        self.hass.config_entries.async_update_entry(entry, data=data)
         return self._reload_or_restart(entry)
 
     async def async_step_converter(
@@ -516,7 +533,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="converter_gone")
         current = settings[index]
         shown = {
-            CONF_NAME: converter_name(current, index),
+            CONF_NAME: converter_name(current, index, self.hass.config.language),
             CONF_HOST: current[CONF_HOST],
             CONF_PORT: current.get(CONF_PORT) or DEFAULT_TCP_PORT,
         }
@@ -614,8 +631,7 @@ class KocomConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Bring in the converters of another entry with their entities."""
         errors: dict[str, str] = {}
-        sources = self._separate_entries()
-        if (entry := self._entry()) is None or not sources:
+        if (entry := self._entry()) is None or not (sources := self._separate_entries(entry.entry_id)):
             return self.async_abort(reason="merge_failed")
         if user_input is not None:
             if user_input[CONF_NAME].strip():

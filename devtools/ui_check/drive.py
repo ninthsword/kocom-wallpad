@@ -28,8 +28,8 @@ DEVICES = (PARENT, "일괄소등", THERMOSTAT, "에어컨", "환기", "엘리베
 THERMOSTAT_ENTITIES = ("0-0", "1-0", "보일러 오류코드 0-0", "보일러 오류코드 1-0")
 # The captured thermostat reports carry a current temperature of 20 degrees (wallpad.py).
 CURRENT_TEMPERATURE = re.compile(r"현재 온도:\s*20\s*°C")
-ENTITY_COUNT = 20  # 19 decoded from the synthetic frames and the connectivity sensor
-LISTED_ENTITIES = ("호출 0-0", "방향 0-0", "현관 0-0", "CO2 0-0", "2-0", "255-0")
+ENTITY_COUNT = 21  # 20 decoded from the synthetic frames and the connectivity sensor
+LISTED_ENTITIES = ("호출 0-0", "호출 상태 0-0", "방향 0-0", "현관 0-0", "CO2 0-0", "2-0", "255-0")
 CONVERTER_LIST = "설정할 변환기를 고르거나 변환기를 추가하세요."
 ADD_CONVERTER = "변환기 추가"
 DISABLE_CONVERTER = "이 변환기 비활성화"
@@ -782,6 +782,15 @@ def steps(page: Page, base: str, shots: Shots, wallpad_port: int) -> None:
     for name in DEVICES:
         see_text(page, name, "device list", exact=True)
     shots.take(page, "08-devices")
+
+    page.get_by_text("엘리베이터", exact=True).filter(visible=True).first.click()
+    page.wait_for_url(re.compile(r"/config/devices/device/"), timeout=WAIT_MS)
+    for name in ("호출 0-0", "호출 상태 0-0", "방향 0-0", "층수 0-0"):
+        see_text(page, name, "elevator device page", exact=True)
+    row = page.locator("hui-sensor-entity-row").filter(has_text="방향 0-0").filter(has_text="도착")
+    see(row, "방향 0-0: 도착", "elevator device page")
+    shots.take(page, "08b-elevator-device")
+    page.goto(base + "/config/devices/dashboard")
 
     screen = f"device page {THERMOSTAT}"
     page.get_by_text(THERMOSTAT, exact=True).filter(visible=True).first.click()

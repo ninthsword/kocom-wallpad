@@ -136,7 +136,7 @@ async def wallpad(hass: HomeAssistant) -> AsyncIterator[Wallpad]:
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        gateway = hass.data[DOMAIN][entry.entry_id]
+        gateway = next(iter(entry.runtime_data.running.values()))
         entity_id = er.async_get(hass).async_get_entity_id(
             Platform.CLIMATE, DOMAIN, f"{ROOM_3.unique_id}:wallpad.invalid"
         )
@@ -229,6 +229,7 @@ async def test_attributes_events_and_translations(hass: HomeAssistant, wallpad: 
 
 @pytest.mark.asyncio
 async def test_logbook_description(hass: HomeAssistant, wallpad: Wallpad) -> None:
+    hass.config.language = "ko"
     described: dict[tuple[str, str], Describer] = {}
 
     def collect(domain: str, event_type: str, describe: Describer) -> None:
@@ -241,20 +242,25 @@ async def test_logbook_description(hass: HomeAssistant, wallpad: Wallpad) -> Non
     await hass.async_block_till_done()
     entry = describe(wallpad.events[0])
     assert entry["message"] == "희망온도 20 → 21 °C (월패드에서 변경)"
+    hass.config.language = "en"
+    assert describe(wallpad.events[0])["message"] == "Target 20 → 21 °C (changed by wallpad)"
     assert entry["entity_id"] == wallpad.entity_id
 
     examples = (
         ("device", {"hvac_mode": {"old": "off", "new": "heat"}, "preset_mode": {"old": "away", "new": "none"}},
-         "난방 켜짐, 외출 해제 (단말기에서 변경)"),
+         "난방 켜짐, 외출 해제 (단말기에서 변경)", "Heating turned on, Away mode cleared (changed by thermostat)"),
         ("integration", {"preset_mode": {"old": "none", "new": "away"}, "target_temperature": {"old": 22.0, "new": 23.0}},
-         "희망온도 22 → 23 °C, 외출 설정 (통합에서 변경)"),
-        ("unknown", {"hvac_mode": {"old": "heat", "new": "off"}}, "난방 꺼짐 (변경 주체 알 수 없음)"),
+         "희망온도 22 → 23 °C, 외출 설정 (통합에서 변경)", "Target 22 → 23 °C, Away mode set (changed by integration)"),
+        ("unknown", {"hvac_mode": {"old": "heat", "new": "off"}}, "난방 꺼짐 (변경 주체 알 수 없음)", "Heating turned off (changed by unknown)"),
     )
-    for source, changes, message in examples:
+    for source, changes, message, english in examples:
         event: Event = Event(
             EVENT_THERMOSTAT_CHANGED,
             {"entity_id": wallpad.entity_id, "source": source, "changes": changes},
         )
+        hass.config.language = "en"
+        assert describe(event)["message"] == english
+        hass.config.language = "ko"
         entry = describe(event)
         assert entry["message"] == message
         assert entry["entity_id"] == wallpad.entity_id

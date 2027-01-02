@@ -29,15 +29,22 @@ def _degrees(value: Any) -> str:
     return str(value)
 
 
-def thermostat_change_message(source: str, changes: dict[str, dict[str, Any]]) -> str:
-    """Return the Korean logbook message for one labelled thermostat change."""
+def thermostat_change_message(source: str, changes: dict[str, dict[str, Any]], language: str = "ko") -> str:
+    """Return the localized logbook message for one labelled thermostat change."""
+    korean = language.startswith("ko")
     parts: list[str] = []
     if target := changes.get("target_temperature"):
-        parts.append(f"희망온도 {_degrees(target['old'])} → {_degrees(target['new'])} °C")
+        label = "희망온도" if korean else "Target"
+        parts.append(f"{label} {_degrees(target['old'])} → {_degrees(target['new'])} °C")
     if mode := changes.get("hvac_mode"):
-        parts.append("난방 켜짐" if mode["new"] == "heat" else "난방 꺼짐")
+        on, off = ("난방 켜짐", "난방 꺼짐") if korean else ("Heating turned on", "Heating turned off")
+        parts.append(on if mode["new"] == "heat" else off)
     if preset := changes.get("preset_mode"):
-        parts.append("외출 설정" if preset["new"] == "away" else "외출 해제")
+        away, home = ("외출 설정", "외출 해제") if korean else ("Away mode set", "Away mode cleared")
+        parts.append(away if preset["new"] == "away" else home)
+    if not korean:
+        actor = {"integration": "integration", "wallpad": "wallpad", "device": "thermostat"}.get(source, "unknown")
+        return ", ".join(parts) + f" (changed by {actor})"
     return ", ".join(parts) + SOURCE_SUFFIX.get(source, SOURCE_SUFFIX["unknown"])
 
 
@@ -55,7 +62,7 @@ def async_describe_events(
         state = hass.states.get(entity_id)
         return {
             LOGBOOK_ENTRY_NAME: state.name if state else entity_id,
-            LOGBOOK_ENTRY_MESSAGE: thermostat_change_message(data["source"], data["changes"]),
+            LOGBOOK_ENTRY_MESSAGE: thermostat_change_message(data["source"], data["changes"], hass.config.language),
             LOGBOOK_ENTRY_ENTITY_ID: entity_id,
         }
 

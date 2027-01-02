@@ -5,25 +5,28 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util.percentage import (
     ordered_list_item_to_percentage,
     percentage_to_ordered_list_item,
 )
 
-from . import running_converters
+from . import KocomConfigEntry, running_converters
+from .const import DOMAIN
 from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
 
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    entry: KocomConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up Kocom fan platform."""
     setup_entities(running_converters(hass, entry), Platform.FAN, KocomFan, async_add_entities)
@@ -71,7 +74,7 @@ class KocomFan(KocomBaseEntity, FanEntity):  # pyright: ignore[reportIncompatibl
     
     @property
     # HA declares a cached descriptor; retain dynamic property semantics.
-    def preset_mode(self) -> str:  # pyright: ignore[reportIncompatibleVariableOverride]
+    def preset_mode(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         return self._device.state["preset_mode"]
     
     @property
@@ -83,21 +86,29 @@ class KocomFan(KocomBaseEntity, FanEntity):  # pyright: ignore[reportIncompatibl
         args = {"speed": 0}
         if percentage > 0:
             args["speed"] = percentage_to_ordered_list_item(self._device.attribute["speed_list"], percentage)
-        await self._async_send_or_raise("환기 풍량 설정", "set_percentage", **args)
+        await self._async_send_or_raise("set_percentage", **args)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
+        if preset_mode not in self.preset_modes:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="unsupported_preset_mode",
+                translation_placeholders={"preset_mode": preset_mode},
+            )
         args = {"preset_mode": preset_mode}
-        await self._async_send_or_raise("환기 모드 설정", "set_preset", **args)
+        await self._async_send_or_raise("set_preset", **args)
 
     async def async_turn_on(
         self,
         percentage: int | None = None,
         preset_mode: str | None = None,
-        *,
-        speed: str | None = None,
         **kwargs: Any,
     ) -> None:
-        await self._async_send_or_raise("환기 켜기", "turn_on")
+        if preset_mode is not None:
+            await self.async_set_preset_mode(preset_mode)
+        elif percentage is not None:
+            await self.async_set_percentage(percentage)
+        else:
+            await self._async_send_or_raise("turn_on")
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._async_send_or_raise("환기 끄기", "turn_off")
+        await self._async_send_or_raise("turn_off")
