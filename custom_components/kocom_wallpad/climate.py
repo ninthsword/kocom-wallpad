@@ -12,16 +12,15 @@ from homeassistant.components.climate.const import (
     HVACAction,
     HVACMode,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, Platform, UnitOfTemperature
 from homeassistant.core import Context, HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoredExtraData
 
-from . import running_converters
-from .const import EVENT_THERMOSTAT_CHANGED, DeviceType, SubType
+from . import KocomConfigEntry, running_converters
+from .const import DOMAIN, EVENT_THERMOSTAT_CHANGED, DeviceType, SubType
 from .entity_base import KocomBaseEntity, setup_entities
 from .gateway import KocomGateway
 from .models import DeviceState
@@ -31,11 +30,13 @@ from .models import DeviceState
 # decorator as Any keeps these overrides dynamic and valid on all of them.
 _dynamic_property: Any = property
 
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    entry: KocomConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up Kocom climate platform."""
     setup_entities(running_converters(hass, entry), Platform.CLIMATE, KocomClimate, async_add_entities)
@@ -45,7 +46,6 @@ class KocomClimate(KocomBaseEntity, ClimateEntity):
     """Representation of a Kocom climate."""
     
     _attr_should_poll = False
-    _enable_turn_on_off_backwards_compatibility = False
 
     _attr_min_temp = 5
     _attr_max_temp = 40
@@ -277,30 +277,40 @@ class KocomClimate(KocomBaseEntity, ClimateEntity):
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         args = {"hvac_mode": hvac_mode}
         await self._async_send_or_raise(
-            "냉난방 모드 설정", "set_hvac", context=self._send_context(), **args
+            "set_hvac", context=self._send_context(), **args
         )
         
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         args = {"fan_mode": fan_mode}
-        await self._async_send_or_raise("풍량 모드 설정", "set_fan", **args)
+        await self._async_send_or_raise("set_fan", **args)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         args = {"preset_mode": preset_mode}
         await self._async_send_or_raise(
-            "외출 모드 설정", "set_preset", context=self._send_context(), **args
+            "set_preset", context=self._send_context(), **args
         )
 
     async def async_set_temperature(self, **kwargs) -> None:
-        if self._device.key.device_type == DeviceType.THERMOSTAT:
+        thermostat = self._device.key.device_type == DeviceType.THERMOSTAT
+        if thermostat or "hvac_mode" in kwargs:
             hvac_mode = kwargs.get("hvac_mode", HVACMode.HEAT)
-            if hvac_mode == HVACMode.OFF:
-                await self.async_set_hvac_mode(HVACMode.OFF)
+            modes = (HVACMode.HEAT, HVACMode.OFF) if thermostat else self.hvac_modes
+            if hvac_mode not in modes:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN, translation_key="unsupported_hvac_mode",
+                    translation_placeholders={"hvac_mode": str(hvac_mode)},
+                )
+            if hvac_mode == HVACMode.OFF or (not thermostat and ATTR_TEMPERATURE not in kwargs):
+                await self.async_set_hvac_mode(hvac_mode)
                 return
-            if hvac_mode != HVACMode.HEAT:
-                raise HomeAssistantError(f"난방에서 지원하지 않는 모드입니다: {hvac_mode}")
+            if not thermostat and hvac_mode != HVACMode.COOL:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN, translation_key="unsupported_ac_mode_with_temperature",
+                    translation_placeholders={"hvac_mode": str(hvac_mode)},
+                )
         args = {"target_temp": float(kwargs[ATTR_TEMPERATURE])}
         await self._async_send_or_raise(
-            "희망온도 설정", "set_temperature", context=self._send_context(), **args
+            "set_temperature", context=self._send_context(), **args
         )
 
     @callback

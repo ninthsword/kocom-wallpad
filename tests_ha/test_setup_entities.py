@@ -10,6 +10,7 @@ from _ha_test_compat import (
     mock_restore_cache_with_extra_data,
 )
 from homeassistant.components.fan import FanEntityFeature
+from homeassistant.components.valve.const import ValveDeviceClass, ValveEntityFeature
 from homeassistant.config_entries import ConfigEntryState, ConfigFlowContext
 from homeassistant.const import EntityCategory, Platform
 from homeassistant.core import HomeAssistant, ServiceCall, State
@@ -21,13 +22,15 @@ from homeassistant.helpers import entity_registry as er
 from custom_components.kocom_wallpad import async_setup_entry
 from custom_components.kocom_wallpad import controller as controller_module
 from custom_components.kocom_wallpad import gateway as gateway_module
+from custom_components.kocom_wallpad.binary_sensor import KocomBinarySensor
+from custom_components.kocom_wallpad.button import KocomButton
 from custom_components.kocom_wallpad.const import DOMAIN, DeviceType, SubType
 from custom_components.kocom_wallpad.gateway import KocomGateway
 from custom_components.kocom_wallpad.light import KocomLight
 from custom_components.kocom_wallpad.models import DeviceKey, DeviceState
 from custom_components.kocom_wallpad.sensor import KocomSensor
-from custom_components.kocom_wallpad.switch import KocomSwitch
 from custom_components.kocom_wallpad.transport import AsyncConnection
+from custom_components.kocom_wallpad.valve import KocomValve
 
 # What an entry holds once its migration step has run.
 CONVERTED = {"host": "wallpad.invalid", "port": 8899, "wallpad_id": "wallpad.invalid", "id": "wallpad.invalid"}
@@ -71,7 +74,7 @@ async def test_gateway_registry_identity_and_reload(hass):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         assert entry.state is ConfigEntryState.LOADED
-        gateway = hass.data[DOMAIN][entry.entry_id]
+        gateway = next(iter(entry.runtime_data.running.values()))
         info = KocomLight(gateway, device).device_info
         if info is not None and not isinstance(info, dict):
             info = info.as_dict()
@@ -90,11 +93,11 @@ async def test_gateway_registry_identity_and_reload(hass):
         registered = registry.async_get(child.id)
         assert isinstance(registered, dr.DeviceEntry)
         assert registered.via_device_id == parent.id
-        assert (registered.name, registered.connections) == ("조명", set())
-        assert hass.data[DOMAIN][entry.entry_id].device_registry_id == parent.id
+        assert (registered.name, registered.connections) == ("Light", set())
+        assert next(iter(entry.runtime_data.running.values())).device_registry_id == parent.id
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
-        assert entry.entry_id not in hass.data[DOMAIN]
+        assert not hasattr(entry, "runtime_data")
         assert stop.await_count == 2
 
 
@@ -111,7 +114,7 @@ async def test_platform_forward_failure_stops_gateway_before_retry(hass, cancel_
     tasks = []
 
     async def forward(_entry, _platforms):
-        gateway = hass.data[DOMAIN][entry.entry_id]
+        gateway = next(iter(entry.runtime_data.running.values()))
         gateways.append(gateway)
         tasks.extend((gateway._task_reader, gateway._task_sender, gateway._task_freshness_queries))
         forwarded.set()
@@ -138,19 +141,19 @@ async def test_platform_forward_failure_stops_gateway_before_retry(hass, cancel_
             assert all(task is not None and task.done() for task in tasks)
             assert not stopped.conn._is_connected()
             writers[0].close.assert_called_once()
-            assert entry.entry_id not in hass.data[DOMAIN]
+            assert not entry.runtime_data.running and entry.runtime_data.stop_listener is None
 
             forward_mock.side_effect = None
             forward_mock.return_value = None
             assert await async_setup_entry(hass, entry)
-            retry = hass.data[DOMAIN][entry.entry_id]
+            retry = next(iter(entry.runtime_data.running.values()))
             assert retry is not stopped and retry.conn._is_connected()
             assert open_tcp.await_count == 2
         finally:
             setup.cancel()
             await asyncio.gather(setup, return_exceptions=True)
-            if (gateway := hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)) is not None:
-                await gateway.async_stop()
+            await entry.runtime_data.stop()
+            entry.runtime_data.unlisten_stop()
 
 
 @pytest.mark.asyncio
@@ -166,7 +169,7 @@ async def test_entities_from_all_kocom_platforms_are_push_only(hass):
             "aa5530bc000100390200100003001a1600006b0d0d",  # air conditioner
             "aa5530bc0001004800001102800007230200f40d0d",  # ventilation
             "aa5530dc002c0101000200000000000000003c0d0d",  # gas valve
-            "aa5530bc0001004400000331320000000000970d0d",  # elevator switch and sensors
+            "aa5530bc0001004400000331320000000000970d0d",  # elevator button and sensors
             "aa5530bc0001006000040000000000000000510d0d",  # motion
             "aa5530bc00010098010023110258012c19328c0d0d",  # air quality
             "aa5530bc0001000eff6500000000000000005f0d0d",  # cutoff binary sensor
@@ -191,12 +194,19 @@ async def test_entities_from_all_kocom_platforms_are_push_only(hass):
             }
             platforms = ep.async_get_platforms(hass, DOMAIN)
             assert {platform.domain for platform in platforms} == {
-                "light", "switch", "climate", "fan", "sensor", "binary_sensor",
+                "light", "switch", "button", "valve", "climate", "fan", "sensor", "binary_sensor",
             }
             for platform in platforms:
                 assert platform.entities, platform.domain
                 for entity in platform.entities.values():
                     assert entity.should_poll is False, entity.entity_id
+                    if isinstance(entity, KocomValve):
+                        assert entity.device_class == ValveDeviceClass.GAS
+                        assert entity.supported_features == ValveEntityFeature.CLOSE
+                        assert not entity.reports_position and entity.is_closed
+                    if isinstance(entity, KocomBinarySensor) and entity._device.key.sub_type == SubType.ERRCODE:
+                        assert entity.entity_category == EntityCategory.DIAGNOSTIC
+                        assert "error_code" in (entity.extra_state_attributes or {})
         finally:
             assert await hass.config_entries.async_unload(entry.entry_id)
 
@@ -225,7 +235,7 @@ async def test_reconfigure_keeps_deselected_lighting_rows_without_restoring_or_r
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         try:
-            first: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+            first: KocomGateway = next(iter(entry.runtime_data.running.values()))
             for _, _, packet in light_packets:
                 first.controller.feed(bytes.fromhex(packet))
             first.controller.feed(thermostat_packet)
@@ -247,7 +257,7 @@ async def test_reconfigure_keeps_deselected_lighting_rows_without_restoring_or_r
             })
             assert result.get("reason") == "reconfigure_successful"
             await hass.async_block_till_done()
-            reloaded: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+            reloaded: KocomGateway = next(iter(entry.runtime_data.running.values()))
             assert reloaded is not first
             for key, _, packet in light_packets:
                 assert reloaded.registry.get(key) is None
@@ -349,7 +359,7 @@ async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselectio
             await settle()
             # Synthetic switch services that change the switches replace the platform's ones.
             calls = _synthetic_switch_services(hass)
-            gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+            gateway: KocomGateway = next(iter(entry.runtime_data.running.values()))
             by_identifier = {
                 identifier: device
                 for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
@@ -357,7 +367,7 @@ async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselectio
             }
             parent = by_identifier[(DOMAIN, host)]
             virtual = by_identifier[(DOMAIN, f"virtual_gasvalve:{host}")]
-            assert virtual.name == "가스밸브" and virtual.via_device_id == parent.id
+            assert virtual.name == "Gas Valve" and virtual.via_device_id == parent.id
             assert "deprecated as device infos" not in caplog.text
             registry = er.async_get(hass)
             entity_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"virtual_gasvalve:{host}")
@@ -413,7 +423,7 @@ async def test_virtual_gasvalve_cuts_follows_switches_and_stops_after_deselectio
             })
             assert result.get("reason") == "reconfigure_successful"
             await settle()
-            reloaded: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+            reloaded: KocomGateway = next(iter(entry.runtime_data.running.values()))
             assert reloaded is not gateway and reloaded.virtual_gasvalve is None
             assert all(key not in entry.data for key in virtual_keys)
             calls.clear()
@@ -523,7 +533,7 @@ async def test_fan_first_and_later_known_presets_reach_real_consumer(hass, first
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        gateway = hass.data[DOMAIN][entry.entry_id]
+        gateway = next(iter(entry.runtime_data.running.values()))
         key = DeviceKey(DeviceType.VENTILATION, 0, 0, SubType.NONE)
         entity_id = er.async_get(hass).async_get_entity_id("fan", DOMAIN, f"{key.unique_id}:wallpad.invalid")
         assert entity_id is not None
@@ -533,7 +543,7 @@ async def test_fan_first_and_later_known_presets_reach_real_consumer(hass, first
         assert bool(original_flags & FanEntityFeature.PRESET_MODE) == (first_mode == 0x02)
         if first_mode == 0x02:
             assert before.attributes["preset_modes"] == ["ventilation", "auto"]
-        for mode, token in ((0x02, "auto"), (0x08, "air purification")):
+        for mode, token in ((0x02, "auto"), (0x08, "air_purification")):
             gateway.controller.feed(report(mode))
             await hass.async_block_till_done()
             state = hass.states.get(entity_id)
@@ -567,13 +577,14 @@ async def restored_elevator(hass, packet=ELEVATOR_ARRIVAL):
     source.controller.feed(packet)
     source._restore_mode = False
     ids, cache = {}, []
-    for platform, subtype in ((Platform.SWITCH, SubType.NONE),
+    for platform, subtype in ((Platform.BUTTON, SubType.NONE),
+                              (Platform.BINARY_SENSOR, SubType.CALL),
                               (Platform.SENSOR, SubType.DIRECTION),
                               (Platform.SENSOR, SubType.FLOOR)):
         key = DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype)
         device = source.registry.get(key)
         assert device is not None
-        entity = KocomSwitch(source, device) if platform == Platform.SWITCH else KocomSensor(source, device)
+        entity = {Platform.BUTTON: KocomButton, Platform.BINARY_SENSOR: KocomBinarySensor, Platform.SENSOR: KocomSensor}[platform](source, device)
         saved = entity.extra_restore_state_data.as_dict()
         assert saved["packet"] == packet.hex()
         unique_id = entity.unique_id
@@ -607,7 +618,7 @@ async def restored_elevator(hass, packet=ELEVATOR_ARRIVAL):
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        gateway = hass.data[DOMAIN][entry.entry_id]
+        gateway = next(iter(entry.runtime_data.running.values()))
         holder.append(gateway)
         assert gateway is not source
         assert sent == []
@@ -623,13 +634,13 @@ async def restored_elevator(hass, packet=ELEVATOR_ARRIVAL):
             await hass.async_block_till_done()
 
 
-async def elevator_service(hass, ids, action):
-    await hass.services.async_call("switch", action, {"entity_id": ids[SubType.NONE]}, blocking=True)
+async def elevator_service(hass, ids):
+    await hass.services.async_call("button", "press", {"entity_id": ids[SubType.NONE]}, blocking=True)
     await hass.async_block_till_done()
 
 
 def elevator_states(hass, ids):
-    states = [hass.states.get(ids[subtype]) for subtype in (SubType.NONE, SubType.DIRECTION, SubType.FLOOR)]
+    states = [hass.states.get(ids[subtype]) for subtype in (SubType.CALL, SubType.DIRECTION, SubType.FLOOR)]
     assert all(state is not None for state in states)
     return [state.state for state in states if state is not None]
 
@@ -643,7 +654,7 @@ def elevator_rows(hass, entry):
 
 def fixed_elevator_ids(hass, entry):
     rows = elevator_rows(hass, entry)
-    subtypes = (SubType.NONE, SubType.DIRECTION, SubType.FLOOR)
+    subtypes = (SubType.NONE, SubType.CALL, SubType.DIRECTION, SubType.FLOOR)
     expected = {subtype: f"9-0_0-{subtype.value}:wallpad.invalid" for subtype in subtypes}
     assert set(rows) == set(expected.values())
     return {subtype: rows[uid].entity_id for subtype, uid in expected.items()}
@@ -668,11 +679,11 @@ async def test_fixed_elevator_calls_before_any_report(hass, line, request_frame,
 
         async def reply(_connection, data):
             sent.append(data)
-            hass.data[DOMAIN][entry.entry_id].controller.feed(response)
+            next(iter(entry.runtime_data.running.values())).controller.feed(response)
             return len(data)
 
         with patch.object(AsyncConnection, "send", reply):
-            await elevator_service(hass, ids, "turn_on")
+            await elevator_service(hass, ids)
         assert sent == [request_frame]
         assert elevator_states(hass, ids) == states
         assert await hass.config_entries.async_unload(entry.entry_id)
@@ -708,10 +719,10 @@ async def test_fixed_elevator_fills_only_missing_states_after_restore(hass):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await _settle(hass)
         ids = fixed_elevator_ids(hass, entry)
-        assert ids[SubType.NONE] == row.entity_id
+        assert ids[SubType.NONE] == row.entity_id.replace("switch.", "button.")
         assert elevator_states(hass, ids) == ["unknown"] * 3
-        gateway = hass.data[DOMAIN][entry.entry_id]
-        for subtype in (SubType.NONE, SubType.DIRECTION):
+        gateway = next(iter(entry.runtime_data.running.values()))
+        for subtype in (SubType.NONE, SubType.CALL, SubType.DIRECTION):
             assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype))._packet == PANEL_ELEVATOR_ACK
         assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.FLOOR)).state is None
         assert sent == []
@@ -726,14 +737,14 @@ async def test_fixed_elevator_first_report_is_shown_and_saved(hass, timing):
     sent = []
     opened, closed, connected, idle, recv, send = _virtual_connection_patches(sent)
     start = KocomGateway.async_start
-    subscribe = KocomSwitch.async_added_to_hass
+    subscribe = KocomButton.async_added_to_hass
 
     async def start_gateway(gateway):
         await start(gateway)
         if timing == "before_platforms":
             gateway.controller.feed(ELEVATOR_ARRIVAL)
 
-    async def subscribe_switch(entity):
+    async def subscribe_button(entity):
         if timing == "before_subscription":
             assert entity._device.state is None
             entity.gateway.controller.feed(ELEVATOR_ARRIVAL)
@@ -742,20 +753,20 @@ async def test_fixed_elevator_first_report_is_shown_and_saved(hass, timing):
     with opened, closed, connected, idle, recv, send:
         with (
             patch.object(KocomGateway, "async_start", start_gateway),
-            patch.object(KocomSwitch, "async_added_to_hass", subscribe_switch),
+            patch.object(KocomButton, "async_added_to_hass", subscribe_button),
         ):
             assert await hass.config_entries.async_setup(entry.entry_id)
             await _settle(hass)
         ids = fixed_elevator_ids(hass, entry)
         if timing == "after_setup":
-            hass.data[DOMAIN][entry.entry_id].controller.feed(ELEVATOR_ARRIVAL)
+            next(iter(entry.runtime_data.running.values())).controller.feed(ELEVATOR_ARRIVAL)
             await _settle(hass)
         assert elevator_states(hass, ids) == ["off", "arrival", "12"]
         packets = {
             entity.entity_id: entity.extra_restore_state_data.as_dict()["packet"]
             for platform in ep.async_get_platforms(hass, DOMAIN)
             for entity in platform.entities.values()
-            if isinstance(entity, (KocomSwitch, KocomSensor)) and entity.entity_id in ids.values()
+            if isinstance(entity, (KocomButton, KocomBinarySensor, KocomSensor)) and entity.entity_id in ids.values()
         }
         assert packets == dict.fromkeys(ids.values(), ELEVATOR_ARRIVAL.hex())
         assert sent == []
@@ -781,19 +792,23 @@ async def test_packetless_elevator_reload_keeps_registry_rows(hass):
             if not settings:
                 assert elevator_states(hass, ids) == ["unknown"] * 3
             else:
-                gateway = hass.data[DOMAIN][entry.entry_id]
+                gateway = next(iter(entry.runtime_data.running.values()))
                 for subtype in ids:
-                    assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype)) is None
+                    device = gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype))
+                    if settings.get("elevator_line") == "auto" and subtype == SubType.NONE:
+                        assert device is not None and device.platform == Platform.BUTTON
+                    else:
+                        assert device is None
         assert sent == []
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 @pytest.mark.asyncio
-async def test_restored_elevator_first_call_reaches_real_switch_service(hass):
+async def test_restored_elevator_first_call_reaches_real_button_service(hass):
     async with restored_elevator(hass) as (gateway, ids, sent, _response, _connected):
         assert elevator_states(hass, ids) == ["unknown", "unknown", "unknown"]
         assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.NONE)).state is False
-        await elevator_service(hass, ids, "turn_on")
+        await elevator_service(hass, ids)
         assert sent == [ELEVATOR_REQUEST]
         assert elevator_states(hass, ids) == ["off", "arrival", "12"]
 
@@ -803,7 +818,7 @@ async def test_restored_legacy_elevator_request_packet_allows_first_call(hass):
     async with restored_elevator(hass, ELEVATOR_REQUEST) as (gateway, ids, sent, _response, _connected):
         assert elevator_states(hass, ids) == ["unknown", "unknown", "unknown"]
         assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.NONE))._packet == ELEVATOR_REQUEST
-        await elevator_service(hass, ids, "turn_on")
+        await elevator_service(hass, ids)
         assert sent == [ELEVATOR_REQUEST]
         assert elevator_states(hass, ids) == ["off", "arrival", "12"]
 
@@ -814,7 +829,7 @@ async def test_restored_panel_elevator_sends_the_panel_call(hass):
         assert elevator_states(hass, ids) == ["unknown", "unknown", "unknown"]
         assert not gateway._elevator_call_polls
         response[0] = PANEL_ELEVATOR_ACK
-        await elevator_service(hass, ids, "turn_on")
+        await elevator_service(hass, ids)
         assert sent == [PANEL_ELEVATOR_CALL]
         assert elevator_states(hass, ids) == ["on", "called", "unknown"]
         gateway.controller.feed(PANEL_ELEVATOR_ARRIVAL)
@@ -828,25 +843,17 @@ async def test_elevator_fresh_arrival_completes_service_with_off_direction_and_f
         gateway.controller.feed(ELEVATOR_ARRIVAL)
         await hass.async_block_till_done()
         assert elevator_states(hass, ids) == ["off", "arrival", "12"]
-        await elevator_service(hass, ids, "turn_on")
+        await elevator_service(hass, ids)
         assert sent == [ELEVATOR_REQUEST]
         assert elevator_states(hass, ids) == ["off", "arrival", "12"]
 
 
 @pytest.mark.asyncio
-async def test_elevator_turn_off_raises_korean_error_without_command_frame(hass, caplog):
-    async with restored_elevator(hass) as (_gateway, ids, sent, _response, connected):
-        with pytest.raises(HomeAssistantError) as error:
-            await elevator_service(hass, ids, "turn_off")
-        assert str(error.value) == "엘리베이터는 호출만 지원하며 호출을 취소할 수 없습니다"
-        assert sent == []
-        connected.return_value = False
-        _gateway._sync_connection_availability()
-        await hass.async_block_till_done()
-        caplog.clear()
-        await elevator_service(hass, ids, "turn_off")
-        assert any(record.name == "homeassistant.helpers.service" and ids[SubType.NONE] in record.getMessage() for record in caplog.records)
-        assert elevator_states(hass, ids) == ["unavailable", "unavailable", "unavailable"]
+async def test_elevator_only_exposes_press(hass):
+    async with restored_elevator(hass) as (_, ids, sent, _, _):
+        assert ids[SubType.NONE].startswith("button.")
+        assert ids[SubType.CALL].startswith("binary_sensor.")
+        assert not hass.services.has_service("button", "turn_off")
         assert sent == []
 
 
@@ -855,8 +862,8 @@ async def test_elevator_echo_only_call_fails_without_confirming_state(hass):
     async with restored_elevator(hass) as (gateway, ids, sent, response, _connected):
         response[0] = ELEVATOR_REQUEST
         with pytest.raises(HomeAssistantError) as error:
-            await elevator_service(hass, ids, "turn_on")
-        assert "실패" in str(error.value)
+            await elevator_service(hass, ids)
+        assert error.value.translation_key == "command_failed"
         assert sent == [ELEVATOR_REQUEST]
         assert elevator_states(hass, ids) == ["unknown", "unknown", "unknown"]
         assert not gateway.is_device_state_confirmed(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.NONE))
@@ -876,14 +883,14 @@ async def test_elevator_disconnect_rejects_service_and_reconnect_is_unknown(hass
         await hass.async_block_till_done()
         assert elevator_states(hass, ids) == ["unavailable", "unavailable", "unavailable"]
         caplog.clear()
-        await elevator_service(hass, ids, "turn_on")
+        await elevator_service(hass, ids)
         assert any(record.name == "homeassistant.helpers.service" and ids[SubType.NONE] in record.getMessage() for record in caplog.records)
         assert sent == []
         connected.return_value = True
         gateway._sync_connection_availability()
         await hass.async_block_till_done()
         assert elevator_states(hass, ids) == ["unknown", "unknown", "unknown"]
-        await elevator_service(hass, ids, "turn_on")
+        await elevator_service(hass, ids)
         assert sent == [ELEVATOR_REQUEST]
         assert elevator_states(hass, ids) == ["off", "arrival", "12"]
 
@@ -898,7 +905,7 @@ async def test_connectivity_sensor_follows_transport_on_the_parent_device(hass: 
         connected.return_value = False
         assert await hass.config_entries.async_setup(entry.entry_id)
         await _settle(hass)
-        gateway: KocomGateway = hass.data[DOMAIN][entry.entry_id]
+        gateway: KocomGateway = next(iter(entry.runtime_data.running.values()))
         registry = er.async_get(hass)
         entity_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"connectivity:{host}")
         assert entity_id is not None
@@ -907,7 +914,7 @@ async def test_connectivity_sensor_follows_transport_on_the_parent_device(hass: 
         assert row.device_id == gateway.device_registry_id and row.entity_category == EntityCategory.DIAGNOSTIC
         parent = dr.async_get(hass).async_get(row.device_id)
         assert parent is not None and parent.identifiers == {(DOMAIN, host)}
-        assert parent.name == "코콤 월패드"
+        assert parent.name == "Kocom Wallpad"
 
         # A converter that is unreachable from the start already shows as disconnected.
         for value, expected in ((False, "off"), (True, "on"), (False, "off"), (True, "on")):

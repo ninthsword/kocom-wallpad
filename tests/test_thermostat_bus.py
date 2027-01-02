@@ -14,7 +14,6 @@ import test_control_path_safety as offline
 # isort: split
 # The offline fixtures install the Home Assistant shims before these imports.
 from homeassistant.components.climate.const import HVACMode
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
@@ -116,7 +115,7 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
     def _start_gateway(self, data: dict[str, object]) -> None:
         self.gateway = gateway.KocomGateway(
             create_autospec(HomeAssistant, instance=True),
-            create_autospec(ConfigEntry, instance=True, data={**offline._CONVERTED, **data}, entry_id="entry"),
+            offline.offline_entry(data={**offline._CONVERTED, **data}, entry_id="entry"),
             "test", 1,
         )
         offline.carry_rooms(self.gateway)
@@ -235,10 +234,10 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unselected_thermostat_does_not_schedule_bootstrap_from_registry(self) -> None:
         await self._select_kinds("light")
-        row = SimpleNamespace(entity_id="climate.test", unique_id="5-1_0-0:test")
+        row = SimpleNamespace(domain="climate", entity_id="climate.test", unique_id="5-1_0-0:test")
         with (
             patch.object(gateway.er, "async_entries_for_config_entry", return_value=[row]),
-            patch.object(self.gateway, "_async_put_entity_dispatch_packet", new=AsyncMock()),
+            patch.object(self.gateway, "_restore_row", return_value=None),
         ):
             await self.gateway.async_get_entity_registry()
         self.assertEqual({_room(1)}, self.gateway._bootstrap_registry_keys)
@@ -789,10 +788,10 @@ class ThermostatBusTests(unittest.IsolatedAsyncioTestCase):
         return self._records(logging.WARNING, "상태 보고를 다시 받았습니다")
 
     async def test_registry_only_bootstrap_room_warns_at_ten_minutes(self) -> None:
-        row = SimpleNamespace(entity_id="climate.test", unique_id="5-0_0-0:test")
+        row = SimpleNamespace(domain="climate", entity_id="climate.test", unique_id="5-0_0-0:test")
         with (
             patch.object(gateway.er, "async_entries_for_config_entry", return_value=[row]),
-            patch.object(gateway.restore_state, "async_get", return_value=SimpleNamespace(last_states={})),
+            patch.object(offline.functions_module.restore_state, "async_get", return_value=SimpleNamespace(last_states={})),
         ):
             await self.gateway.async_get_entity_registry()
         self.assertEqual([], self.gateway.get_devices_from_platform(Platform.CLIMATE))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from math import isfinite
@@ -22,7 +23,6 @@ from homeassistant.core import (
     callback,
 )
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import restore_state
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event
 
@@ -64,8 +64,16 @@ from .controller import (
     PacketFrame,
     ThermostatFrameKind,
     ThermostatSettings,
+    elevator_states,
+    normalize_ventil_modes,
 )
-from .functions import async_store_converter, device_row, is_provided
+from .functions import (
+    async_store_converter,
+    device_row,
+    is_provided,
+    row_device_type,
+    stored_state,
+)
 from .models import DeviceKey, DeviceState
 from .transport import AsyncConnection
 from .virtual_gasvalve import VirtualGasValve, virtual_gasvalve_settings
@@ -381,7 +389,7 @@ class KocomGateway:
     @property
     def name(self) -> str:
         """Return the name shown for this converter."""
-        return converter_name(self.settings, self.index)
+        return converter_name(self.settings, self.index, self.hass.config.language)
 
     async def async_start(self) -> None:
         self._stopping = False
@@ -400,12 +408,18 @@ class KocomGateway:
                 return
         self._last_rx_monotonic = self.conn.idle_since()
         self._last_tx_monotonic = self.conn.idle_since()
-        self._task_reader = asyncio.create_task(self._read_loop())
-        self._task_sender = asyncio.create_task(self._sender_loop())
+        self._task_reader = self.entry.async_create_background_task(
+            self.hass, self._read_loop(), name=f"Kocom converter {self.index + 1} reader", eager_start=False
+        )
+        self._task_sender = self.entry.async_create_background_task(
+            self.hass, self._sender_loop(), name=f"Kocom converter {self.index + 1} sender", eager_start=False
+        )
         if self.virtual_gasvalve is not None:
             self.virtual_gasvalve.start()
         self._sync_connection_availability()
-        self._task_freshness_queries = asyncio.create_task(self._async_freshness_queries())
+        self._task_freshness_queries = self.entry.async_create_background_task(
+            self.hass, self._async_freshness_queries(), name=f"Kocom converter {self.index + 1} freshness", eager_start=False
+        )
         if self._boiler_sources is not None:
             self._boiler_unsubscribe = async_track_state_change_event(
                 self.hass, self._boiler_sources.entities, self._on_boiler_state_change
@@ -1068,7 +1082,7 @@ class KocomGateway:
     ) -> bool:
         if not self._is_device_selected(key.device_type):
             return False
-        if key.device_type == DeviceType.ELEVATOR and action != "turn_on":
+        if key.device_type == DeviceType.ELEVATOR and action != "press":
             return False
         item = _CmdItem(
             key=key, action=action, kwargs=kwargs, context=context,
@@ -1322,11 +1336,7 @@ class KocomGateway:
             self._elevator_call_polls[room] = timer, raw
             return
         # Silence ends only the call session. Preserve the poll for restoration.
-        for subtype, platform, state in (
-            (SubType.NONE, Platform.SWITCH, False),
-            (SubType.DIRECTION, Platform.SENSOR, "unknown"),
-        ):
-            dev = DeviceState(DeviceKey(DeviceType.ELEVATOR, room, 0, subtype), platform, {}, state)
+        for dev in elevator_states(room, False, None):
             dev._packet = raw
             self.on_device_state(dev, is_report=False)
 
@@ -1448,8 +1458,8 @@ class KocomGateway:
         keys = [keys_by_identity[identity] for identity in sorted(keys_by_identity)]
         if keys:
             self._bootstrap_scheduled_generation = generation
-            task = asyncio.create_task(
-                self._async_bootstrap_queries(keys, generation)
+            task = self.entry.async_create_background_task(
+                self.hass, self._async_bootstrap_queries(keys, generation), name=f"Kocom converter {self.index + 1} bootstrap", eager_start=False
             )
             self._task_bootstrap_queries = task
             self._bootstrap_query_tasks.add(task)
@@ -1585,53 +1595,87 @@ class KocomGateway:
     def get_devices_from_platform(self, platform: Platform) -> list[DeviceState]:
         return self.registry.all_by_platform(platform)
 
-    async def _async_put_entity_dispatch_packet(self, entity_id: str) -> None:
-        store = restore_state.async_get(self.hass)
-        get_stored_state = getattr(store, "async_get_stored_state", None)
-        if callable(get_stored_state):
-            state = cast("restore_state.StoredState | None", get_stored_state(entity_id))
+    def _restore_row(self, entity: er.RegistryEntry) -> tuple[datetime, dict[str, Any]] | None:
+        from . import _entry_persistence
+
+        state = stored_state(self.hass, entity.entity_id)
+        if state and state.extra_data:
+            data = state.extra_data.as_dict()
+        elif state is None and entity.domain == Platform.BUTTON:
+            seeds = _entry_persistence(self.hass, self.entry.entry_id).migrated_elevator_seeds
+            data = seeds.pop(entity.entity_id, None)
         else:
-            # Core 2026.11 no longer declares last_states; older Cores reach this branch.
-            state = cast("restore_state.StoredState | None", cast(Any, store).last_states.get(entity_id))
-        if not (state and state.extra_data):
-            return
-        packet = state.extra_data.as_dict().get("packet")
-        if not packet:
-            return
-        ent_reg = er.async_get(self.hass)
-        ent_entry = ent_reg.async_get(entity_id)
-        if ent_entry and ent_entry.unique_id:
-            self._force_register_uid = ent_entry.unique_id.split(":")[0]
-        LOGGER.debug("복원 상태의 패킷: %s", packet)
-        self.controller._dispatch_packet(bytes.fromhex(packet))
-        self._force_register_uid = None
-        device_storage = state.extra_data.as_dict().get("device_storage", {})
-        LOGGER.debug("복원 상태의 device_storage: %s", device_storage)
-        self.controller._device_storage = device_storage
+            return None
+        if not data:
+            return None
+        if "device_storage" in data:
+            self.controller._device_storage = deepcopy(data["device_storage"])
+            normalize_ventil_modes(self.controller._device_storage)
+        if packet := data.get("packet"):
+            self._force_register_uid = entity.unique_id.partition(":")[0] if entity.unique_id else None
+            try:
+                self.controller._dispatch_packet(bytes.fromhex(packet))
+            finally:
+                self._force_register_uid = None
+        if "device_storage" in data:
+            return (state.last_seen if state else datetime.min.replace(tzinfo=UTC), data["device_storage"])
+        return None
 
     async def async_get_entity_registry(self) -> None:
         self._restore_mode = True
         try:
-            entity_registry = er.async_get(self.hass)
-            entities = er.async_entries_for_config_entry(entity_registry, self.entry.entry_id)
+            entities = er.async_entries_for_config_entry(er.async_get(self.hass), self.entry.entry_id)
+            # Preserve unrelated rows' positions when inferring the line from legacy packets.
+            order = (SubType.NONE, SubType.CALL, SubType.FLOOR, SubType.DIRECTION)
+            ranks = {str(subtype.value): rank for rank, subtype in enumerate(order)}
+            slots = [i for i, row in enumerate(entities) if row.unique_id and row_device_type(row) == DeviceType.ELEVATOR]
+            ordered = sorted(
+                (entities[i] for i in slots),
+                key=lambda row: (
+                    0 if row.disabled else 1,
+                    ranks.get(row.unique_id.partition(":")[0].rpartition("-")[2], len(order)),
+                ),
+            )
+            for i, row in zip(slots, ordered, strict=True):
+                entities[i] = row
             self._bootstrap_registry_keys.clear()
+            latest = latest_panel = None
             for entity in entities:
                 if not self._restores(entity):
                     continue
                 key = self._bootstrap_key_from_entity_entry(entity)
                 if key is not None:
                     self._bootstrap_registry_keys.add(key)
-                await self._async_put_entity_dispatch_packet(entity.entity_id)
+                restored = self._restore_row(entity)
+                if restored is None:
+                    continue
+                if latest is None or restored[0] > latest[0]:
+                    latest = restored
+                if "panel_elevators" in restored[1] and (latest_panel is None or restored[0] > latest_panel[0]):
+                    latest_panel = restored
+            if latest is not None:
+                self.controller._device_storage = deepcopy(latest[1])
+                normalize_ventil_modes(self.controller._device_storage)
+            if latest_panel is not None:
+                self.controller._panel_elevators = {
+                    r for r in latest_panel[1]["panel_elevators"] if isinstance(r, int) and not isinstance(r, bool)
+                }
+                self.controller._device_storage["panel_elevators"] = sorted(self.controller._panel_elevators)
         finally:
             self._restore_mode = False
 
+        for uid, carrier in self.carriers.items():
+            if carrier is not self or not uid.startswith(f"{DeviceType.ELEVATOR.value}-"):
+                continue
+            room = uid.partition("-")[2].partition("_")[0]
+            if len(room) <= 3 and room.isdecimal():
+                key = DeviceKey(DeviceType.ELEVATOR, int(room), 0, SubType.NONE)
+                if key.unique_id == uid and self.registry.get(key) is None:
+                    self.registry.upsert(DeviceState(key, Platform.BUTTON, {}, False))
+
         if any(peer.has_fixed_elevator for peer in self.peers):
-            for subtype, platform in (
-                (SubType.NONE, Platform.SWITCH),
-                (SubType.DIRECTION, Platform.SENSOR),
-                (SubType.FLOOR, Platform.SENSOR),
-            ):
-                dev = DeviceState(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype), platform, {}, None)
+            floor = DeviceState(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.FLOOR), Platform.SENSOR, {}, None)
+            for dev in [*elevator_states(0, None, None), floor]:
                 if (
                     self.has_fixed_elevator and self.carriers.get(dev.key.unique_id) is None
                     and dev.key.unique_id not in self.disabled_devices

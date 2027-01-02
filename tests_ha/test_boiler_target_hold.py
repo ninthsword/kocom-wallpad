@@ -175,7 +175,7 @@ async def rig(hass: HomeAssistant, request: pytest.FixtureRequest) -> AsyncItera
         patch.object(KocomGateway, "_schedule_bootstrap_queries"),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
-        gateway = hass.data[DOMAIN][entry.entry_id]
+        gateway = next(iter(entry.runtime_data.running.values()))
         gateway.controller.feed(initial)
         await hass.async_block_till_done()
         entity = er.async_get(hass).async_get_entity_id(

@@ -9,7 +9,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.kocom_wallpad import const
+from custom_components.kocom_wallpad import _PERSISTENT_KEY, const
 from custom_components.kocom_wallpad.gateway import KocomGateway
 from custom_components.kocom_wallpad.models import DeviceKey
 from custom_components.kocom_wallpad.transport import AsyncConnection
@@ -100,4 +100,4 @@ async def test_reload_holds_bootstrap_and_retains_diagnostic_counts(hass: HomeAs
             assert reloaded.is_device_state_confirmed(room_4)
         finally:
             await hass.config_entries.async_remove(entry.entry_id)
-    assert entry.entry_id not in hass.data[const.DOMAIN]["thermostat_bus_stats"]
+    assert entry.entry_id not in hass.data[_PERSISTENT_KEY]

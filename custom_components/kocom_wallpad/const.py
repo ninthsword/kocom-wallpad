@@ -15,6 +15,8 @@ DOMAIN = "kocom_wallpad"
 PLATFORMS = [
     Platform.LIGHT,
     Platform.SWITCH,
+    Platform.VALVE,
+    Platform.BUTTON,
     Platform.CLIMATE,
     Platform.FAN,
     Platform.SENSOR,
@@ -157,9 +159,10 @@ def with_converters(data: Mapping[str, Any], settings: Sequence[Mapping[str, Any
     }
 
 
-def converter_name(settings: Mapping[str, Any], index: int) -> str:
+def converter_name(settings: Mapping[str, Any], index: int, language: str | None = None) -> str:
     """Return the name shown for one converter."""
-    return settings.get(CONF_NAME) or f"변환기 {index + 1}"
+    label = "변환기" if language is None or language.startswith("ko") else "Converter"
+    return settings.get(CONF_NAME) or f"{label} {index + 1}"
 
 
 def elevator_line(data: object) -> str:
@@ -193,3 +196,4 @@ class SubType(IntEnum):
     VOC = 9
     TEMP = 10
     HUMIDITY = 11
+    CALL = 12

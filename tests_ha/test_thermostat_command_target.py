@@ -13,7 +13,7 @@ from _ha_test_compat import (
 )
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, State
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import restore_state
 
@@ -162,7 +162,7 @@ async def loaded(
         stack.enter_context(patch.object(AsyncConnection, "send", send))
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        gateway = hass.data[DOMAIN][entry.entry_id]
+        gateway = next(iter(entry.runtime_data.running.values()))
         entity_id = er.async_get(hass).async_get_entity_id(
             Platform.CLIMATE, DOMAIN, f"{ROOM_1.unique_id}:{HOST}"
         )
@@ -235,8 +235,9 @@ async def test_set_temperature_heat_or_omitted_mode_keeps_the_temperature_frame(
 @pytest.mark.asyncio
 async def test_set_temperature_rejects_unsupported_thermostat_mode(hass: HomeAssistant) -> None:
     async with loaded(hass, AT_HOME) as wallpad:
-        with pytest.raises(HomeAssistantError, match="지원하지 않는 모드"):
+        with pytest.raises(ServiceValidationError) as error:
             await wallpad.call("set_temperature", {"temperature": 23, "hvac_mode": "cool"})
+        assert error.value.translation_key == "unsupported_hvac_mode"
         assert wallpad.sent == []
 
 

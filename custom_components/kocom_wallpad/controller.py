@@ -17,7 +17,13 @@ from homeassistant.components.climate.const import (
 )
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.components.switch import SwitchDeviceClass
-from homeassistant.const import Platform, UnitOfTemperature
+from homeassistant.const import (
+    PERCENTAGE,
+    Platform,
+    UnitOfDensity,
+    UnitOfRatio,
+    UnitOfTemperature,
+)
 
 from .const import (
     CHANGE_SOURCE_WINDOW_SEC,
@@ -36,6 +42,7 @@ from .models import (
     AIRCONDITIONER_HVAC_MAP,
     DEVICE_TYPE_MAP,
     ELEVATOR_DIRECTION_MAP,
+    ELEVATOR_DIRECTIONS,
     VENTILATION_PRESET_MAP,
     DeviceKey,
     DeviceState,
@@ -51,6 +58,36 @@ REV_DT_MAP = {v: k for k, v in DEVICE_TYPE_MAP.items()}
 REV_AC_HVAC_MAP = {v: k for k, v in AIRCONDITIONER_HVAC_MAP.items()}
 REV_AC_FAN_MAP = {v: k for k, v in AIRCONDITIONER_FAN_MAP.items()}
 REV_VENT_PRESET_MAP = {v: k for k, v in VENTILATION_PRESET_MAP.items()}
+
+
+def normalize_ventil_modes(storage: dict[str, Any]) -> None:
+    """Upgrade only discovered presets, leaving first discovery to the controller."""
+    modes = storage.get("ventil_modes")
+    if not isinstance(modes, list):
+        return
+    valid = []
+    for mode in modes:
+        if mode == "air purification":
+            mode = "air_purification"
+        if isinstance(mode, str) and mode in REV_VENT_PRESET_MAP and mode not in valid:
+            valid.append(mode)
+    if valid:
+        storage["ventil_modes"] = valid
+    else:
+        del storage["ventil_modes"]
+
+
+def elevator_states(room: int, active: bool | None, motion: str | None) -> list[DeviceState]:
+    """Keep call confirmation, call status and direction on the same report."""
+    key = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.NONE)
+    return [
+        DeviceState(key, Platform.BUTTON, {}, active),
+        DeviceState(replace(key, sub_type=SubType.CALL), Platform.BINARY_SENSOR, {}, active),
+        DeviceState(replace(key, sub_type=SubType.DIRECTION), Platform.SENSOR, {
+            "device_class": SensorDeviceClass.ENUM, "options": list(ELEVATOR_DIRECTIONS),
+        }, motion),
+    ]
+
 
 # An elevator can talk to the entrance panel instead of the wallpad. Room FF
 # carries its calls and means room 0.
@@ -701,12 +738,12 @@ class KocomController:
                 sub_type=SubType.NONE,
             )
             state = frame.payload[0] >> 4 == 0x01
-            preset_mode = VENTILATION_PRESET_MAP.get(frame.payload[1], "unknown")
+            preset_mode = VENTILATION_PRESET_MAP.get(frame.payload[1])
             speed = frame.payload[2]
             co2_value = (frame.payload[4] * 100) + frame.payload[5]
             error_code = frame.payload[6]
 
-            if preset_mode != "unknown" and preset_mode != "ventilation":
+            if preset_mode is not None and preset_mode != "ventilation":
                 if self._device_storage.get("ventil_modes") is None:
                     LOGGER.debug("기본값 이외의 새 환기 모드를 발견했습니다.")
                     self._device_storage["ventil_feature"] = True
@@ -735,7 +772,7 @@ class KocomController:
             )
             attribute = {
                 "device_class": SensorDeviceClass.CO2,
-                "unit_of_measurement": "ppm"
+                "unit_of_measurement": UnitOfRatio.PARTS_PER_MILLION
             }
             if co2_value > 0:
                 dev = DeviceState(key=key, platform=Platform.SENSOR, attribute=attribute, state=co2_value)
@@ -767,7 +804,7 @@ class KocomController:
                 sub_type=SubType.NONE,
             )
             state = frame.command == 0x01
-            dev = DeviceState(key=key, platform=Platform.SWITCH, attribute={}, state=state)
+            dev = DeviceState(key=key, platform=Platform.VALVE, attribute={}, state=state)
             return dev
 
     @staticmethod
@@ -811,16 +848,17 @@ class KocomController:
         self._panel_elevators.add(room)
         active = motion in ("called", "downward", "upward")
         if not getattr(self.gateway, "_restore_mode", False):
+            self._device_storage["panel_elevators"] = sorted(self._panel_elevators)
             if active:
                 self.gateway.on_elevator_call_poll(room, frame.raw)
             else:
                 self.gateway.cancel_elevator_call_poll(room)
-        states = [
-            DeviceState(replace(direction, sub_type=SubType.NONE), Platform.SWITCH, {}, active),
-            DeviceState(direction, Platform.SENSOR, {}, motion),
-        ]
+        states = elevator_states(room, active, motion)
+        label = None
         if floor:
+            self._device_storage["available_floor"] = True
             label = f"B{floor & 0x0F}" if floor >> 4 == 0x08 else str(floor)
+        if self._device_storage.get("available_floor"):
             states.append(DeviceState(replace(direction, sub_type=SubType.FLOOR), Platform.SENSOR, {}, label))
         return states
 
@@ -841,6 +879,8 @@ class KocomController:
         restoring = getattr(self.gateway, "_restore_mode", False)
         room = frame.dev_room
         self._panel_elevators.discard(room)
+        if not restoring:
+            self._device_storage["panel_elevators"] = sorted(self._panel_elevators)
         if (
             frame.raw[2] == 0x30
             and 0xBC <= frame.raw[3] <= 0xBF
@@ -850,7 +890,6 @@ class KocomController:
             and frame.command == 0x01
             and frame.payload == b"\x03" + bytes(7)
         ):
-            switch = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.NONE)
             direction = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.DIRECTION)
             registry = getattr(self.gateway, "registry", None)
             confirmed = getattr(self.gateway, "is_device_state_confirmed", None)
@@ -861,10 +900,7 @@ class KocomController:
             on_poll = getattr(self.gateway, "on_elevator_call_poll", None)
             if not restoring and on_poll:
                 on_poll(room, frame.raw)
-            return [
-                DeviceState(switch, Platform.SWITCH, {}, True),
-                DeviceState(direction, Platform.SENSOR, {}, motion),
-            ]
+            return elevator_states(room, True, motion)
 
         # Even a moving report supersedes polling. Silence after it cannot end motion.
         if not restoring and frame.dest == b"\x01\x00" and frame.src[0] == 0x44 and frame.command == 0:
@@ -872,45 +908,13 @@ class KocomController:
             if cancel:
                 cancel(room)
 
-        states: list[DeviceState] = []
-        key = DeviceKey(
-            device_type=frame.dev_type,
-            room_index=frame.dev_room,
-            device_index=0,
-            sub_type=SubType.NONE,
-        )
-        state = False
-        if frame.payload[0] == 0x03:
-            state = False
-        elif frame.payload[0] in (0x01, 0x02) or frame.packet_type == 0x0D:
-            state = True
-        dev = DeviceState(key=key, platform=Platform.SWITCH, attribute={}, state=state)
-        states.append(dev)
-
-        key = DeviceKey(
-            device_type=frame.dev_type,
-            room_index=frame.dev_room,
-            device_index=0,
-            sub_type=SubType.DIRECTION,
-        )
-        state = ""
-        if frame.payload[0] == 0x00 and frame.packet_type == 0x0D:
-            state = "called"
-        else:
-            state = ELEVATOR_DIRECTION_MAP.get(frame.payload[0], "unknown")
-        dev = DeviceState(key=key, platform=Platform.SENSOR, attribute={}, state=state)
-        states.append(dev)
-        
-        key = DeviceKey(
-            device_type=frame.dev_type,
-            room_index=frame.dev_room,
-            device_index=0,
-            sub_type=SubType.FLOOR,
-        )
-        state = ""
-        if frame.payload[1] == 0x00:
-            state = "unknown"
-        else:
+        code = frame.payload[0]
+        active = code in (1, 2) or (code != 3 and frame.packet_type == 0x0D)
+        motion = "called" if code == 0 and active else ELEVATOR_DIRECTION_MAP.get(code)
+        states = elevator_states(room, active, motion)
+        key = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.FLOOR)
+        state = None
+        if frame.payload[1] != 0x00:
             if frame.payload[2] != 0x00:
                 state = f"{chr(frame.payload[1])}{chr(frame.payload[2])}"
             else:
@@ -918,7 +922,7 @@ class KocomController:
                     state = f"B{frame.payload[1] & 0x0F!s}"
                 else:
                     state = str(frame.payload[1])
-        if state != "" and state != "unknown":
+        if state is not None and state != "":
             self._device_storage["available_floor"] = True
         if self._device_storage.get("available_floor", False):
             dev = DeviceState(key=key, platform=Platform.SENSOR, attribute={}, state=state)
@@ -944,12 +948,12 @@ class KocomController:
         states: list[DeviceState] = []
         if frame.command in (0x00, 0x3A):
             data_mapping = {
-                SubType.PM10: (SensorDeviceClass.PM10, "µg/m³", frame.payload[0]),
-                SubType.PM25: (SensorDeviceClass.PM25, "µg/m³", frame.payload[1]),
-                SubType.CO2: (SensorDeviceClass.CO2, "ppm", int.from_bytes(frame.payload[2:4], 'big')),
-                SubType.VOC: (SensorDeviceClass.VOLATILE_ORGANIC_COMPOUNDS, "µg/m³", int.from_bytes(frame.payload[4:6], 'big')),
+                SubType.PM10: (SensorDeviceClass.PM10, UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, frame.payload[0]),
+                SubType.PM25: (SensorDeviceClass.PM25, UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, frame.payload[1]),
+                SubType.CO2: (SensorDeviceClass.CO2, UnitOfRatio.PARTS_PER_MILLION, int.from_bytes(frame.payload[2:4], 'big')),
+                SubType.VOC: (SensorDeviceClass.VOLATILE_ORGANIC_COMPOUNDS, UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, int.from_bytes(frame.payload[4:6], 'big')),
                 SubType.TEMP: (SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, frame.payload[6]),
-                SubType.HUMIDITY: (SensorDeviceClass.HUMIDITY, "%", frame.payload[7]),
+                SubType.HUMIDITY: (SensorDeviceClass.HUMIDITY, PERCENTAGE, frame.payload[7]),
             }
             for key, value in data_mapping.items():
                 device_class, native_unit, state = value
@@ -1006,7 +1010,7 @@ class KocomController:
         return line == "panel" or (line == "auto" and 0 in self._panel_elevators)
 
     def _expect_for_elevator(self, key: DeviceKey, action: str) -> tuple[Predicate, float]:
-        if action != "turn_on":
+        if action != "press" or key.sub_type != SubType.NONE:
             raise ValueError(f"엘리베이터에서 지원하지 않는 동작입니다: {action}")
         panel = self._uses_panel_call(key)
 
@@ -1064,7 +1068,7 @@ class KocomController:
     def _expect_for_gasvalve(self, key: DeviceKey, action: str, **kwargs: Any) -> tuple[Predicate, float]:
         # 밸브는 동작이 느릴 수 있으니 기본 타임아웃 상향
         base_timeout = max(CMD_CONFIRM_TIMEOUT, 1.5)
-        if action != "turn_off":
+        if action != "close_valve":
             raise ValueError(f"가스 밸브에서 지원하지 않는 동작입니다: {action}")
         return self._match_key_and(key, lambda d: bool(d.state) is False), base_timeout
 
@@ -1153,11 +1157,11 @@ class KocomController:
         elif device_type == DeviceType.AIRCONDITIONER:
             data = self._generate_airconditioner(action, data, **kwargs)
         elif device_type == DeviceType.GASVALVE:
-            if action != "turn_off":
+            if action != "close_valve":
                 raise ValueError(f"가스 밸브에서 지원하지 않는 동작입니다: {action}")
             command = bytes([0x02])
         elif device_type == DeviceType.ELEVATOR:
-            if action != "turn_on":
+            if action != "press" or key.sub_type != SubType.NONE:
                 raise ValueError(f"엘리베이터에서 지원하지 않는 동작입니다: {action}")
             dest_dev = bytes([0x01])
             dest_room = bytes([0x00])

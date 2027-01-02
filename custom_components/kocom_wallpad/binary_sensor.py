@@ -8,25 +8,26 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import running_converters
-from .const import DOMAIN, VIRTUAL_GASVALVE, converters
+from . import KocomConfigEntry, running_converters
+from .const import DOMAIN, VIRTUAL_GASVALVE, DeviceType, SubType, converters
 from .entity_base import KocomBaseEntity, setup_entities
 from .functions import wallpad_device_identifier
 from .gateway import KocomGateway
 from .models import DeviceState
 from .virtual_gasvalve import VirtualGasValve
 
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: KocomConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up Kocom binary sensor platform."""
@@ -39,16 +40,26 @@ async def async_setup_entry(
 
 
 # Preserve the HA MRO mixing cached descriptors and dynamic properties.
-class KocomBinarySensor(KocomBaseEntity, BinarySensorEntity):  # pyright: ignore[reportIncompatibleVariableOverride]
+class KocomBinarySensor(KocomBaseEntity, BinarySensorEntity):
     """Representation of a Kocom binary sensor."""
 
     def __init__(self, gateway: KocomGateway, device: DeviceState) -> None:
         """Initialize the binary sensor."""
         super().__init__(gateway, device)
+        if device.key.sub_type == SubType.ERRCODE:
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def available(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
+        if self._device.key.device_type == DeviceType.ELEVATOR:
+            return self.gateway.is_transport_available()
+        return super().available
 
     @property
     # HA declares a cached descriptor; retain dynamic property semantics.
-    def is_on(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
+    def is_on(self) -> bool | None:  # pyright: ignore[reportIncompatibleVariableOverride]
+        if self._device.key.device_type == DeviceType.ELEVATOR and not self.gateway.is_device_state_confirmed(self._device.key):
+            return None
         return self._device.state
     
     @property
@@ -78,8 +89,8 @@ class KocomVirtualGasValve(BinarySensorEntity):
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, identity)},
             manufacturer="KOCOM",
-            model="가스밸브 가상 단말기",
-            name="가스밸브",
+            model="Virtual Gas Valve",
+            translation_key=VIRTUAL_GASVALVE,
             # Setup registers the parent device before it creates entities.
             via_device_id=cast(str, gateway.device_registry_id),
         )

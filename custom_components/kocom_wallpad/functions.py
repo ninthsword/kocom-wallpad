@@ -4,22 +4,29 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any, cast
 
+from homeassistant.components.valve.const import ValveDeviceClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, CONF_NAME
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import CONF_HOST, CONF_NAME, Platform
+from homeassistant.core import HomeAssistant, callback, split_entity_id
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import restore_state
+from homeassistant.helpers.translation import async_get_cached_translations
 
 from .const import (
     CONF_CONVERTER_ID,
+    CONF_VIRTUAL_GASVALVE_CUT_RELAY,
+    CONF_VIRTUAL_GASVALVE_MASTER,
     CONF_WALLPAD_ID,
     DEVICE_KIND_BY_TYPE,
     DOMAIN,
     LOGGER,
     VIRTUAL_GASVALVE,
     DeviceType,
+    SubType,
     connected_devices,
     converters,
     elevator_line,
@@ -28,21 +35,43 @@ from .const import (
 )
 
 ENTRY_TITLE = "코콤 월패드"
-FUNCTIONS = {
-    DeviceType.LIGHT: ("KOCOM LIGHT", "조명"),
-    DeviceType.DIMMINGLIGHT: ("KOCOM LIGHT", "조명"),
-    DeviceType.LIGHTCUTOFF: ("KOCOM LIGHTCUTOFF", "일괄소등"),
-    DeviceType.OUTLET: ("KOCOM OUTLET", "콘센트"),
-    DeviceType.THERMOSTAT: ("KOCOM THERMOSTAT", "난방"),
-    DeviceType.AIRCONDITIONER: ("KOCOM AIRCONDITIONER", "에어컨"),
-    DeviceType.VENTILATION: ("KOCOM VENTILATION", "환기"),
-    DeviceType.GASVALVE: ("KOCOM GASVALVE", "가스밸브"),
-    DeviceType.ELEVATOR: ("KOCOM ELEVATOR", "엘리베이터"),
-    DeviceType.MOTION: ("KOCOM MOTION", "움직임 감지기"),
-    DeviceType.AIRQUALITY: ("KOCOM AIRQUALITY", "공기질"),
+FUNCTIONS: dict[DeviceType, tuple[str, str]] = {
+    DeviceType.LIGHT: ("KOCOM LIGHT", "light"),
+    DeviceType.DIMMINGLIGHT: ("KOCOM LIGHT", "light"),
+    DeviceType.LIGHTCUTOFF: ("KOCOM LIGHTCUTOFF", "lightcutoff"),
+    DeviceType.OUTLET: ("KOCOM OUTLET", "outlet"),
+    DeviceType.THERMOSTAT: ("KOCOM THERMOSTAT", "thermostat"),
+    DeviceType.AIRCONDITIONER: ("KOCOM AIRCONDITIONER", "airconditioner"),
+    DeviceType.VENTILATION: ("KOCOM VENTILATION", "ventilation"),
+    DeviceType.GASVALVE: ("KOCOM GASVALVE", "gasvalve"),
+    DeviceType.ELEVATOR: ("KOCOM ELEVATOR", "elevator"),
+    DeviceType.MOTION: ("KOCOM MOTION", "motion"),
+    DeviceType.AIRQUALITY: ("KOCOM AIRQUALITY", "airquality"),
 }
 
+_DEFAULT_NAMES = {
+    "wallpad": ("코콤 월패드", "Kocom Wallpad"),
+    "light": ("조명", "Light"),
+    "lightcutoff": ("일괄소등", "All Lights Off"),
+    "outlet": ("콘센트", "Outlet"),
+    "thermostat": ("난방", "Heating"),
+    "airconditioner": ("에어컨", "Air Conditioner"),
+    "ventilation": ("환기", "Ventilation"),
+    "gasvalve": ("가스밸브", "Gas Valve"),
+    "virtual_gasvalve": ("가스밸브", "Gas Valve"),
+    "elevator": ("엘리베이터", "Elevator"),
+    "motion": ("움직임 감지기", "Motion Detector"),
+    "airquality": ("공기질", "Air Quality"),
+}
 _FUNCTION_IDENTIFIERS = frozenset(identifier for identifier, _ in FUNCTIONS.values())
+
+
+def device_name(hass: HomeAssistant, translation_key: str) -> str:
+    """Resolve a registry name even when isolated tests have no translation cache."""
+    language = hass.config.language
+    names = async_get_cached_translations(hass, language, "device", DOMAIN)
+    key = f"component.{DOMAIN}.device.{translation_key}.name"
+    return names.get(key) or _DEFAULT_NAMES[translation_key][0 if language.startswith("ko") else 1]
 
 
 def wallpad_id(entry: ConfigEntry) -> str:
@@ -122,10 +151,10 @@ def async_wallpad_device(hass: HomeAssistant, entry: ConfigEntry) -> dr.DeviceEn
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, identifier)},
         manufacturer="KOCOM",
-        model="Kocom Wallpad",
-        name=ENTRY_TITLE,
+        model="Wallpad",
+        translation_key="wallpad",
     )
-    if identifier != wallpad_id(entry) and entry.minor_version >= 2:
+    if identifier != wallpad_id(entry) and (entry.version, entry.minor_version) >= (1, 2):
         # Earlier conversions could leave the parent and function sharing a device.
         _async_group_by_function(hass, entry, parent)
     return parent
@@ -136,15 +165,15 @@ def _function_device(
     former: dr.DeviceEntry | None,
 ) -> dr.DeviceEntry:
     """Return a function's device; a missing one is created with the former device's area."""
-    identifier, name = FUNCTIONS[device_type]
+    identifier, device_key = FUNCTIONS[device_type]
     devices = dr.async_get(hass)
     is_new = identifier not in _identifiers(hass, entry)
     device = devices.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, identifier)},
-        manufacturer="KOCOM Co., Ltd",
-        model="Smart Wallpad",
-        name=name,
+        manufacturer="KOCOM",
+        model="Wallpad",
+        translation_key=device_key,
     )
     if device.via_device_id is None:
         # Set together, so that the next start sees and completes a device that an error left without them.
@@ -204,7 +233,8 @@ def _async_group_by_function(hass: HomeAssistant, entry: ConfigEntry, parent: dr
         else:
             devices.async_update_device(
                 device.id, new_identifiers={(DOMAIN, own)}, new_connections=set(),
-                name=FUNCTIONS[rows[own][0][0]][1], via_device_id=parent.id,
+                name=device_name(hass, FUNCTIONS[rows[own][0][0]][1]), via_device_id=parent.id,
+                manufacturer="KOCOM", model="Wallpad",
             )
         for identifier, items in rows.items():
             if identifier != own:
@@ -272,14 +302,27 @@ def _async_rename(hass: HomeAssistant, entry: ConfigEntry, names: Mapping[str, s
         if row_device_type(row) is not None:
             name = name.replace("{id}", row.unique_id.split("-")[1].replace("_", "-"))
         er.async_get(hass).async_update_entity(row.entity_id, original_name=name)
+    _refresh_devices(hass, entry)
+
+
+def _refresh_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Refresh default metadata without changing user overrides or device identities."""
     devices = dr.async_get(hass)
+    functions = dict(FUNCTIONS.values())
     for value, device_id in _identifiers(hass, entry).items():
-        if value.startswith(f"{VIRTUAL_GASVALVE}:"):
-            devices.async_update_device(device_id, name=FUNCTIONS[DeviceType.GASVALVE][1])
+        if value == wallpad_device_identifier(entry):
+            continue
+        virtual = value.startswith(f"{VIRTUAL_GASVALVE}:")
+        key = VIRTUAL_GASVALVE if virtual else functions.get(value)
+        if key:
+            devices.async_update_device(
+                device_id, name=device_name(hass, key), manufacturer="KOCOM",
+                model="Virtual Gas Valve" if virtual else "Wallpad",
+            )
 
 
 @callback
-def async_migrate_registry(hass: HomeAssistant, entry: ConfigEntry, names: Mapping[str, str]) -> None:
+def async_migrate_registry(hass: HomeAssistant, entry: ConfigEntry, names: Mapping[str, str], *, entry_title: str) -> None:
     """Move an entry of version 1.1 to one wallpad grouped by function.
 
     Every step looks for what is still in the old form, so a conversion that an error ended goes on
@@ -301,9 +344,102 @@ def async_migrate_registry(hass: HomeAssistant, entry: ConfigEntry, names: Mappi
     async_remove_empty_devices(hass, entry)
     titles = {other.title for other in hass.config_entries.async_entries(DOMAIN)}
     changes: dict[str, Any] = {"minor_version": 2}
-    if entry.title == host and ENTRY_TITLE not in titles:
-        changes["title"] = ENTRY_TITLE
+    if entry.title == host and entry_title not in titles:
+        changes["title"] = entry_title
     hass.config_entries.async_update_entry(entry, **changes)
+
+
+def stored_state(hass: HomeAssistant, entity_id: str) -> restore_state.StoredState | None:
+    """Read by registry id on recent Core versions and by entity id on older ones."""
+    store = restore_state.async_get(hass)
+    get_state = getattr(store, "async_get_stored_state", None)
+    if callable(get_state):
+        return cast("restore_state.StoredState | None", get_state(entity_id))
+    return cast("restore_state.StoredState | None", cast(Any, store).last_states.get(entity_id))
+
+
+def free_wallpad_id(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
+    """Defer claiming an id still held by another entry until a later setup."""
+    wid = wallpad_id(entry)
+    if entry.unique_id != wid and not any(
+        other.unique_id == wid for other in hass.config_entries.async_entries(DOMAIN) if other is not entry
+    ):
+        return {"unique_id": wid}
+    return {}
+
+
+def _replace_switch(hass: HomeAssistant, entry: ConfigEntry, row: er.RegistryEntry,
+                    names: Mapping[str, str], gas: bool) -> er.RegistryEntry:
+    """Finish both replacements before the caller removes the source of their settings."""
+    from . import _entry_persistence
+
+    entities = er.async_get(hass)
+    object_id = split_entity_id(row.entity_id)[1]
+    slot = row.unique_id.split("-")[1].replace("_", "-")
+    converter = row_converter(row)
+
+    def create(domain: Platform, uid: str, key: str, suggested: str) -> er.RegistryEntry:
+        name = names.get(f"component.{DOMAIN}.entity.{domain}.{key}.name")
+        target = entities.async_get_or_create(
+            domain, DOMAIN, uid, suggested_object_id=suggested, has_entity_name=True,
+            config_entry=entry, device_id=row.device_id, original_name=name.replace("{id}", slot) if name else None,
+            original_device_class=ValveDeviceClass.GAS if gas else None, translation_key=key,
+            disabled_by=row.disabled_by, hidden_by=row.hidden_by,
+            get_initial_options=(lambda: {DOMAIN: {"converter": converter}}) if converter is not None else None,
+        )
+        if converter is not None:
+            async_store_converter(hass, target, converter)
+        return target
+
+    replacement = create(Platform.VALVE if gas else Platform.BUTTON, row.unique_id,
+                         "gasvalve" if gas else "elevator", object_id)
+    entities.async_update_entity(
+        replacement.entity_id, name=row.name, area_id=row.area_id, icon=row.icon, aliases=row.aliases,
+        labels=row.labels, categories=row.categories, hidden_by=row.hidden_by, disabled_by=row.disabled_by,
+    )
+    if not gas and is_provided(row, entry):
+        state = stored_state(hass, row.entity_id)
+        if state and state.extra_data:
+            seeds = _entry_persistence(hass, entry.entry_id).migrated_elevator_seeds
+            seeds[replacement.entity_id] = deepcopy(state.extra_data.as_dict())
+        device, _, scope = row.unique_id.partition(":")
+        base = device.rpartition("-")[0]
+        call = create(Platform.BINARY_SENSOR, f"{base}-{SubType.CALL.value}:{scope}",
+                      "elevator-call", f"{object_id}_call")
+        entities.async_update_entity(call.entity_id, area_id=row.area_id,
+                                     hidden_by=row.hidden_by, disabled_by=row.disabled_by)
+        if converter is not None:
+            for subtype in (SubType.DIRECTION, SubType.FLOOR):
+                sensor = device_row(hass, entry, Platform.SENSOR, f"{base}-{subtype.value}")
+                if sensor and row_converter(sensor) is None:
+                    async_store_converter(hass, sensor, converter)
+    return replacement
+
+
+@callback
+def async_migrate_v1_to_v2(hass: HomeAssistant, entry: ConfigEntry, names: Mapping[str, str]) -> None:
+    """Replace legacy switches and commit the version only after registry cleanup."""
+    async_wallpad_device(hass, entry)
+    _refresh_devices(hass, entry)
+    references = {
+        reference
+        for other in hass.config_entries.async_entries(DOMAIN)
+        for settings in (*converters(other.data), *(line.data for line in other.subentries.values()))
+        for key in (CONF_VIRTUAL_GASVALVE_MASTER, CONF_VIRTUAL_GASVALVE_CUT_RELAY)
+        if isinstance(reference := settings.get(key), str)
+    }
+    for row in _rows(hass, entry):
+        kind = row_device_type(row)
+        if row.domain != Platform.SWITCH or kind not in (DeviceType.GASVALVE, DeviceType.ELEVATOR):
+            continue
+        gas = kind == DeviceType.GASVALVE
+        replacement = _replace_switch(hass, entry, row, names, gas)
+        er.async_get(hass).async_remove(row.entity_id)
+        notice = " 변환기 설정에서 가상 가스밸브 스위치를 다시 선택하세요." if row.entity_id in references else ""
+        LOGGER.warning("%s 엔티티가 %s(으)로 변경되었습니다. 자동화에서 %s 동작을 사용하세요.%s",
+                       row.entity_id, replacement.entity_id, "valve.close_valve" if gas else "button.press", notice)
+    async_remove_empty_devices(hass, entry)
+    hass.config_entries.async_update_entry(entry, version=2, minor_version=1, **free_wallpad_id(hass, entry))
 
 
 @callback
@@ -343,6 +479,7 @@ def async_take_rows(hass: HomeAssistant, source: ConfigEntry, entry: ConfigEntry
                 device_id, new_config_entry_id=entry.entry_id, new_config_subentry_id=None,
                 new_connections=set(), via_device_id=parent.id,
             )
+    _refresh_devices(hass, entry)
 
 
 @callback

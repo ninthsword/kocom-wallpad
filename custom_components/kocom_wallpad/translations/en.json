@@ -1,5 +1,25 @@
 {
     "title": "Kocom Wallpad",
+    "exceptions": {
+        "no_enabled_converters": {
+            "message": "No converters are enabled. Enable at least one converter."
+        },
+        "not_connected": {
+            "message": "Cannot connect to the Kocom wallpad."
+        },
+        "command_failed": {
+            "message": "The wallpad command failed."
+        },
+        "unsupported_hvac_mode": {
+            "message": "Unsupported HVAC mode ({hvac_mode})."
+        },
+        "unsupported_ac_mode_with_temperature": {
+            "message": "Cannot set a temperature in {hvac_mode} mode."
+        },
+        "unsupported_preset_mode": {
+            "message": "Unsupported ventilation preset ({preset_mode})."
+        }
+    },
     "config": {
         "step": {
             "user": {
@@ -7,190 +27,188 @@
                 "data": {
                     "host": "Host",
                     "port": "Port",
-                    "connected_devices": "연결된 장치",
-                    "elevator_line": "엘리베이터 통신 방식",
-                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
+                    "connected_devices": "Connected devices",
+                    "elevator_line": "Elevator communication mode",
+                    "cutoff_release_after_light": "Send an extra all-lights-off release after a light command",
                     "boiler_target_hold": "Hold displayed heating setpoint",
                     "boiler_power": "Boiler instantaneous power",
                     "boiler_heating": "Boiler heating status",
                     "boiler_heating_state": "Active heating state",
                     "boiler_dhw": "Boiler hot-water status",
-                    "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
-                    "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
-                    "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단"
+                    "virtual_gasvalve_master": "Circuit breaker relay linked to the automatic fire extinguisher",
+                    "virtual_gasvalve_cut_relay": "Induction cooktop cutoff relay",
+                    "virtual_gasvalve_cut_on": "Cut power when the relay is on"
                 },
                 "data_description": {
-                    "host": "If it is serial communication, enter Host and ignore Port.",
-                    "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
-                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
+                    "host": "For serial connections, enter the device path as the host and ignore the port.",
+                    "connected_devices": "Select the devices connected to the wallpad. Lights include dimmable lights and the all-lights-off signal.",
+                    "cutoff_release_after_light": "Off by default. If a release was observed on this connection, send another release one second after a light command is acknowledged. The effect may vary by model and has not been verified.",
                     "boiler_target_hold": "Keep the Home Assistant setpoint displayed for up to 60 seconds while checking for a boiler start. Off by default.",
                     "boiler_power": "Select an instantaneous power sensor that reports W or kW.",
                     "boiler_heating": "Select a heating-only binary sensor or a sensor that reports heating or combustion. A status sensor also requires a hot-water input.",
                     "boiler_heating_state": "Enter the exact state a status sensor reports when heating or combustion is active. Defaults to heating.",
                     "boiler_dhw": "Select a binary sensor that turns on during hot-water use. This is optional with a heating-only binary sensor.",
-                    "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
-                    "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
-                    "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다."
+                    "virtual_gasvalve_master": "Required for the virtual gas valve. When this switch is off, the valve reports closed. A shutoff request from the wallpad turns the switch off. The integration never turns it on.",
+                    "virtual_gasvalve_cut_relay": "Required for the virtual gas valve. When the relay cuts power, the valve reports closed. A shutoff request from the wallpad switches the relay to the cutoff state. The integration never restores power.",
+                    "virtual_gasvalve_cut_on": "Enable if the relay cuts power when on. Disable if it cuts power when off. Enabled by default."
                 }
             },
             "reconfigure": {
-                "title": "코콤 월패드 재구성",
-                "description": "설정할 변환기를 고르거나 변환기를 추가하세요.",
+                "title": "Reconfigure Kocom Wallpad",
+                "description": "Select a converter to configure or add a new one.",
                 "data": {
-                    "converter": "변환기"
+                    "converter": "Converter"
                 }
             },
             "converter": {
-                "description": "변환기의 이름과 주소, 연결된 장치, 통신 및 난방 표시 설정을 변경하세요.",
+                "description": "Edit the converter name, address, connected devices, communication settings and heating options.",
                 "data": {
-                    "name": "변환기 이름",
-                    "host": "호스트",
-                    "port": "포트",
-                    "connected_devices": "연결된 장치",
-                    "elevator_line": "엘리베이터 통신 방식",
-                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
-                    "ack_wait": "단말기 확인 응답 대기",
-                    "report_wait": "단말기 상태 보고 대기",
-                    "boiler_target_hold": "난방 희망온도 표시 유지",
-                    "boiler_power": "보일러 순간 소비 전력",
-                    "boiler_heating": "보일러 난방 상태",
-                    "boiler_heating_state": "난방 중 상태값",
-                    "boiler_dhw": "보일러 온수 사용 상태",
-                    "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
-                    "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
-                    "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단",
-                    "disabled": "이 변환기 비활성화",
-                    "remove_converter": "이 변환기 삭제"
+                    "name": "Converter name",
+                    "host": "Host",
+                    "port": "Port",
+                    "connected_devices": "Connected devices",
+                    "elevator_line": "Elevator communication mode",
+                    "cutoff_release_after_light": "Send an extra all-lights-off release after a light command",
+                    "ack_wait": "Acknowledgment timeout",
+                    "report_wait": "Status report timeout",
+                    "boiler_target_hold": "Hold displayed heating setpoint",
+                    "boiler_power": "Boiler instantaneous power",
+                    "boiler_heating": "Boiler heating status",
+                    "boiler_heating_state": "Active heating state",
+                    "boiler_dhw": "Boiler hot-water status",
+                    "virtual_gasvalve_master": "Circuit breaker relay linked to the automatic fire extinguisher",
+                    "virtual_gasvalve_cut_relay": "Induction cooktop cutoff relay",
+                    "virtual_gasvalve_cut_on": "Cut power when the relay is on",
+                    "disabled": "Disable this converter",
+                    "remove_converter": "Remove this converter"
                 },
                 "data_description": {
-                    "host": "새 변환기로 바꿨다면 주소와 포트만 고치세요. 엔티티와 이력은 유지됩니다. 시리얼 통신이면 장치 경로를 입력하고 포트는 무시하세요.",
-                    "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
-                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
-                    "ack_wait": "난방 요청을 보낸 뒤 단말기의 확인 응답을 기다리는 시간입니다. 0.5초부터 3초까지 설정할 수 있으며 기본값은 1초입니다.",
-                    "report_wait": "확인 응답을 받은 난방 명령이나 조회의 상태 보고를 송신 시점부터 기다리는 시간입니다. 2초부터 10초까지 설정할 수 있으며 기본값은 5초입니다.",
-                    "boiler_target_hold": "보일러 센서로 난방 시작을 확인하는 동안 Home Assistant의 희망온도 표시를 최대 60초 유지합니다. 기본값은 꺼짐입니다.",
-                    "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
-                    "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
-                    "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
-                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다.",
-                    "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
-                    "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
-                    "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다.",
-                    "disabled": "켜고 저장하면 설정과 엔티티는 유지한 채 이 변환기의 연결과 통신을 중지합니다. 활성화된 마지막 변환기는 비활성화할 수 없습니다.",
-                    "remove_converter": "켜고 저장하면 이 변환기와 이 변환기가 담당하던 엔티티를 삭제합니다."
+                    "host": "To replace a converter, change only its address and port to keep your entities and history. For serial connections, enter the device path and ignore the port.",
+                    "connected_devices": "Select the devices connected to the wallpad. Lights include dimmable lights and the all-lights-off signal.",
+                    "cutoff_release_after_light": "Off by default. If a release was observed on this connection, send another release one second after a light command is acknowledged. The effect may vary by model and has not been verified.",
+                    "ack_wait": "Wait for the thermostat to acknowledge a heating request. Choose 0.5 to 3 seconds. The default is 1 second.",
+                    "report_wait": "Wait for a status report after an acknowledged heating command or a query. Choose 2 to 10 seconds. The default is 5 seconds.",
+                    "boiler_target_hold": "Keep the Home Assistant setpoint displayed for up to 60 seconds while checking for a boiler start. Off by default.",
+                    "boiler_power": "Select an instantaneous power sensor that reports W or kW.",
+                    "boiler_heating": "Select a heating-only binary sensor or a sensor that reports heating or combustion. A status sensor also requires a hot-water input.",
+                    "boiler_heating_state": "Enter the exact state a status sensor reports when heating or combustion is active. Defaults to heating.",
+                    "boiler_dhw": "Select a binary sensor that turns on during hot-water use. This is optional with a heating-only binary sensor.",
+                    "virtual_gasvalve_master": "Required for the virtual gas valve. When this switch is off, the valve reports closed. A shutoff request from the wallpad turns the switch off. The integration never turns it on.",
+                    "virtual_gasvalve_cut_relay": "Required for the virtual gas valve. When the relay cuts power, the valve reports closed. A shutoff request from the wallpad switches the relay to the cutoff state. The integration never restores power.",
+                    "virtual_gasvalve_cut_on": "Enable if the relay cuts power when on. Disable if it cuts power when off. Enabled by default.",
+                    "disabled": "Enable and save to disconnect this converter while keeping its settings and entities. You cannot disable the last active converter.",
+                    "remove_converter": "Enable and save to delete this converter and its entities."
                 },
-                "title": "변환기 설정"
+                "title": "Converter settings"
             },
             "add": {
-                "description": "변환기 이름과 주소, 포트를 입력하세요. 이름은 연결 상태 센서와 재구성 화면에만 표시됩니다.",
+                "description": "Enter the converter name, address and port. The name appears only on the connectivity sensor and the reconfiguration screen.",
                 "data": {
-                    "name": "변환기 이름",
-                    "host": "호스트",
-                    "port": "포트",
-                    "connected_devices": "연결된 장치",
-                    "elevator_line": "엘리베이터 통신 방식",
-                    "cutoff_release_after_light": "조명 명령 후 일괄소등 해제 추가 송신",
-                    "boiler_target_hold": "난방 희망온도 표시 유지",
-                    "boiler_power": "보일러 순간 소비 전력",
-                    "boiler_heating": "보일러 난방 상태",
-                    "boiler_heating_state": "난방 중 상태값",
-                    "boiler_dhw": "보일러 온수 사용 상태",
-                    "virtual_gasvalve_master": "자동소화장치 연동 차단기 릴레이",
-                    "virtual_gasvalve_cut_relay": "인덕션 차단 릴레이",
-                    "virtual_gasvalve_cut_on": "차단 릴레이가 켜지면 차단"
+                    "name": "Converter name",
+                    "host": "Host",
+                    "port": "Port",
+                    "connected_devices": "Connected devices",
+                    "elevator_line": "Elevator communication mode",
+                    "cutoff_release_after_light": "Send an extra all-lights-off release after a light command",
+                    "boiler_target_hold": "Hold displayed heating setpoint",
+                    "boiler_power": "Boiler instantaneous power",
+                    "boiler_heating": "Boiler heating status",
+                    "boiler_heating_state": "Active heating state",
+                    "boiler_dhw": "Boiler hot-water status",
+                    "virtual_gasvalve_master": "Circuit breaker relay linked to the automatic fire extinguisher",
+                    "virtual_gasvalve_cut_relay": "Induction cooktop cutoff relay",
+                    "virtual_gasvalve_cut_on": "Cut power when the relay is on"
                 },
                 "data_description": {
-                    "host": "시리얼 통신인 경우 호스트에 입력하고 포트는 무시하세요.",
-                    "connected_devices": "월패드에 연결된 장치 종류를 선택하세요. 조명에는 디밍 조명과 일괄소등 신호가 포함됩니다.",
-                    "cutoff_release_after_light": "기본값은 꺼짐입니다. 현재 연결에서 일괄소등 해제가 확인된 경우에만 조명 명령 확인 후 1초 뒤 추가 송신합니다. 모델별 실제 효과는 확인되지 않았습니다.",
-                    "boiler_target_hold": "보일러 센서로 난방 시작을 확인하는 동안 Home Assistant의 희망온도 표시를 최대 60초 유지합니다. 기본값은 꺼짐입니다.",
-                    "boiler_power": "단위가 W 또는 kW인 순간 소비 전력 센서를 선택하세요.",
-                    "boiler_heating": "난방만 감지하는 이진 센서 또는 난방·연소 상태를 보고하는 센서를 선택하세요. 후자의 경우 온수 사용 상태가 필요합니다.",
-                    "boiler_heating_state": "상태 센서가 난방 또는 연소 중에 보고하는 정확한 상태값을 입력하세요. 기본값은 heating입니다.",
-                    "boiler_dhw": "온수 사용 중 켜지는 이진 센서를 선택하세요. 난방만 감지하는 이진 센서를 선택한 경우 생략할 수 있습니다.",
-                    "virtual_gasvalve_master": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 꺼져 있으면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 이 스위치를 끕니다. 켜는 동작은 하지 않습니다.",
-                    "virtual_gasvalve_cut_relay": "가스밸브 가상 단말기를 선택한 경우 필요합니다. 이 스위치가 차단 상태이면 밸브를 닫힘으로 보고하고, 월패드에서 가스 차단을 누르면 차단 상태로 바꿉니다. 전원을 복구하는 동작은 하지 않습니다.",
-                    "virtual_gasvalve_cut_on": "켜짐이면 인덕션 차단 릴레이가 켜졌을 때, 꺼짐이면 꺼졌을 때를 차단 상태로 봅니다. 기본값은 켜짐입니다."
+                    "host": "For serial connections, enter the device path as the host and ignore the port.",
+                    "connected_devices": "Select the devices connected to the wallpad. Lights include dimmable lights and the all-lights-off signal.",
+                    "cutoff_release_after_light": "Off by default. If a release was observed on this connection, send another release one second after a light command is acknowledged. The effect may vary by model and has not been verified.",
+                    "boiler_target_hold": "Keep the Home Assistant setpoint displayed for up to 60 seconds while checking for a boiler start. Off by default.",
+                    "boiler_power": "Select an instantaneous power sensor that reports W or kW.",
+                    "boiler_heating": "Select a heating-only binary sensor or a sensor that reports heating or combustion. A status sensor also requires a hot-water input.",
+                    "boiler_heating_state": "Enter the exact state a status sensor reports when heating or combustion is active. Defaults to heating.",
+                    "boiler_dhw": "Select a binary sensor that turns on during hot-water use. This is optional with a heating-only binary sensor.",
+                    "virtual_gasvalve_master": "Required for the virtual gas valve. When this switch is off, the valve reports closed. A shutoff request from the wallpad turns the switch off. The integration never turns it on.",
+                    "virtual_gasvalve_cut_relay": "Required for the virtual gas valve. When the relay cuts power, the valve reports closed. A shutoff request from the wallpad switches the relay to the cutoff state. The integration never restores power.",
+                    "virtual_gasvalve_cut_on": "Enable if the relay cuts power when on. Disable if it cuts power when off. Enabled by default."
                 },
-                "title": "변환기 추가"
+                "title": "Add converter"
             },
             "merge": {
-                "title": "다른 설정 항목의 변환기 합치기",
-                "description": "같은 월패드에 연결했지만 따로 등록한 변환기를 이 항목으로 옮깁니다. 저장된 설정과 엔티티, 이력은 유지되고 기존 항목은 사라집니다. 되돌릴 수 없으므로 먼저 백업하세요.",
+                "title": "Merge converters from another entry",
+                "description": "Move converters registered separately for the same wallpad into this entry. Settings, entities and history are preserved. The old entry is removed. Back up first because this cannot be undone.",
                 "data": {
-                    "name": "변환기 이름",
-                    "entry": "합칠 설정 항목"
+                    "name": "Converter name",
+                    "entry": "Entry to merge"
                 },
                 "data_description": {
-                    "name": "옮겨 올 항목의 첫 번째 변환기에 붙일 이름입니다."
+                    "name": "Name for the first converter in the incoming entry."
                 }
             }
         },
         "abort": {
-            "already_configured": "이미 등록된 변환기입니다.",
-            "single_instance_allowed": "Only a single configuration is allowed.",
-            "reconfigure_successful": "설정을 저장했습니다.",
-            "entry_gone": "재구성하던 항목이 없습니다. 삭제했거나 다른 항목에 합쳤는지 통합구성요소 화면에서 확인하세요.",
-            "converter_gone": "선택한 변환기가 없습니다. 재구성을 다시 여세요.",
-            "merged": "변환기를 합쳤습니다.",
-            "merge_failed": "변환기를 합치지 못했습니다. 두 항목이 모두 정상으로 실행 중인지, 그사이 설정이 바뀌지 않았는지 확인한 뒤 다시 시도하세요.",
-            "merge_conflict": "두 항목에 같은 장치의 엔티티가 있어 합칠 수 없습니다. 두 항목의 엔티티 목록에서 겹치는 장치를 확인하세요. 같은 월패드라면 한쪽 항목을 삭제한 뒤 변환기를 추가하세요.",
-            "not_converted": "이 항목은 아직 새 구조로 바뀌지 않았습니다. 항목을 켜거나 Home Assistant를 재시작한 뒤 다시 여세요.",
-            "last_enabled_converter": "활성화된 마지막 변환기는 삭제하거나 비활성화할 수 없습니다. 다른 변환기를 먼저 활성화하거나 코콤 월패드 항목을 관리하세요.",
-            "reconfigure_restart_required": "설정을 저장했습니다. 현재 항목을 다시 로드할 수 없어 Home Assistant를 재시작한 뒤에 적용됩니다.",
-            "last_converter": "마지막 변환기는 삭제할 수 없습니다. 더 쓰지 않는다면 코콤 월패드 항목을 삭제하세요."
+            "already_configured": "This converter is already configured.",
+            "reconfigure_successful": "Settings saved.",
+            "entry_gone": "The entry being edited is gone. Check the integrations page to see if it was deleted or merged.",
+            "converter_gone": "The selected converter is gone. Reopen the configuration screen.",
+            "merged": "Converters merged.",
+            "merge_failed": "Could not merge converters. Check that both entries are running and their settings have not changed, then try again.",
+            "merge_conflict": "Both entries have entities for the same device. Compare their entity lists. If they share a wallpad, delete one entry and add its converter to the other.",
+            "not_converted": "This entry has not been migrated yet. Enable it or restart Home Assistant, then reopen it.",
+            "last_enabled_converter": "You cannot remove or disable the last active converter. Enable another converter first or manage the Kocom Wallpad entry.",
+            "reconfigure_restart_required": "Settings saved. The entry could not be reloaded. Restart Home Assistant to apply the changes.",
+            "last_converter": "You cannot remove the last converter. Delete the Kocom Wallpad entry if you no longer need it."
         },
         "error": {
             "invalid_host": "Enter a host or serial device path.",
             "invalid_port": "Enter a TCP port from 1 to 65535.",
-            "cannot_connect": "Failed to connect.",
-            "invalid_elevator_line": "엘리베이터 통신 방식을 자동, 월패드, 현관 패널 중에서 선택하세요.",
-            "no_connected_devices": "연결된 장치를 하나 이상 선택하세요.",
-            "last_enabled_converter": "활성화된 마지막 변환기는 비활성화할 수 없습니다. 모두 중지하려면 코콤 월패드 항목을 비활성화하세요.",
-            "invalid_disabled": "변환기 비활성화 여부를 켜짐 또는 꺼짐으로 선택하세요.",
-            "invalid_cutoff_release": "추가 송신 여부를 켜짐 또는 꺼짐으로 선택하세요.",
-            "invalid_ack_wait": "확인 응답 대기 시간은 0.5초부터 3초 사이로 입력하세요.",
-            "invalid_report_wait": "상태 보고 대기 시간은 2초부터 10초 사이로 입력하세요.",
-            "report_wait_shorter_than_ack_wait": "상태 보고 대기 시간은 확인 응답 대기 시간과 같거나 길어야 합니다.",
+            "invalid_elevator_line": "Choose Automatic, Wallpad or Entrance panel for elevator communication.",
+            "no_connected_devices": "Select at least one connected device.",
+            "last_enabled_converter": "You cannot disable the last active converter. Disable the Kocom Wallpad entry to stop all converters.",
+            "invalid_disabled": "Choose whether to disable the converter.",
+            "invalid_cutoff_release": "Choose whether to send an extra release.",
+            "invalid_ack_wait": "Enter an acknowledgment timeout between 0.5 and 3 seconds.",
+            "invalid_report_wait": "Enter a status report timeout between 2 and 10 seconds.",
+            "report_wait_shorter_than_ack_wait": "The status report timeout must be at least as long as the acknowledgment timeout.",
             "invalid_boiler_target_hold": "Choose whether to hold the displayed heating setpoint.",
             "invalid_boiler_source": "Select a sensor entity for this field.",
             "duplicate_boiler_source": "Choose a different entity for each field.",
             "invalid_boiler_heating_state": "Enter a valid active heating state reported by the sensor.",
             "boiler_dhw_required": "Select a hot-water binary sensor when using a status sensor.",
-            "virtual_gasvalve_with_gasvalve": "가스밸브 가상 단말기는 가스밸브와 함께 선택할 수 없습니다.",
-            "virtual_gasvalve_switch_required": "가스밸브 가상 단말기에 사용할 스위치 엔티티를 선택하세요.",
-            "virtual_gasvalve_same_switch": "차단기 릴레이와 인덕션 차단 릴레이는 서로 다른 엔티티로 선택하세요.",
-            "invalid_virtual_gasvalve_cut_on": "차단 릴레이의 차단 방향을 켜짐 또는 꺼짐으로 선택하세요.",
-            "invalid_name": "변환기 이름을 입력하세요.",
-            "already_configured": "이미 등록된 변환기입니다."
+            "virtual_gasvalve_with_gasvalve": "You cannot select both a virtual gas valve and a physical gas valve.",
+            "virtual_gasvalve_switch_required": "Select a switch entity for the virtual gas valve.",
+            "virtual_gasvalve_same_switch": "Select different switches for the circuit breaker and the cooktop cutoff relay.",
+            "invalid_virtual_gasvalve_cut_on": "Choose whether the relay cuts power when on or off.",
+            "invalid_name": "Enter a converter name.",
+            "already_configured": "This converter is already configured."
         }
     },
     "selector": {
         "converter": {
             "options": {
-                "add": "변환기 추가",
-                "merge": "다른 설정 항목의 변환기 합치기"
+                "add": "Add converter",
+                "merge": "Merge converters from another entry"
             }
         },
         "elevator_line": {
             "options": {
-                "auto": "자동",
-                "wallpad": "월패드",
-                "panel": "현관 패널"
+                "auto": "Automatic",
+                "wallpad": "Wallpad",
+                "panel": "Entrance panel"
             }
         },
         "connected_devices": {
             "options": {
-                "light": "조명",
-                "outlet": "콘센트",
-                "thermostat": "난방",
-                "airconditioner": "에어컨",
-                "ventilation": "환기",
-                "gasvalve": "가스밸브",
-                "virtual_gasvalve": "가스밸브 가상 단말기",
-                "elevator": "엘리베이터",
-                "motion": "현관 움직임 감지기",
-                "airquality": "공기질 센서"
+                "light": "Lights",
+                "outlet": "Outlets",
+                "thermostat": "Heating",
+                "airconditioner": "Air conditioning",
+                "ventilation": "Ventilation",
+                "gasvalve": "Gas valve",
+                "virtual_gasvalve": "Virtual gas valve",
+                "elevator": "Elevator",
+                "motion": "Entrance motion detector",
+                "airquality": "Air quality sensor"
             }
         }
     },
@@ -209,12 +227,6 @@
         "switch": {
             "outlet": {
                 "name": "{id}"
-            },
-            "gasvalve": {
-                "name": "{id}"
-            },
-            "elevator": {
-                "name": "Call {id}"
             }
         },
         "climate": {
@@ -265,13 +277,13 @@
                 "name": "{id}",
                 "state_attributes": {
                     "preset_mode": {
-                        "name": "모드",
+                        "name": "Mode",
                         "state": {
-                            "auto": "자동",
-                            "ventilation": "환기",
-                            "sleep": "수면",
-                            "bypass": "바이패스",
-                            "unknown": "알 수 없음"
+                            "auto": "Automatic",
+                            "ventilation": "Ventilation",
+                            "sleep": "Sleep",
+                            "bypass": "Bypass",
+                            "air_purification": "Air purification"
                         }
                     }
                 }
@@ -279,7 +291,14 @@
         },
         "sensor": {
             "elevator-direction": {
-                "name": "Direction {id}"
+                "name": "Direction {id}",
+                "state": {
+                    "idle": "Idle",
+                    "upward": "Upward",
+                    "downward": "Downward",
+                    "arrival": "Arrival",
+                    "called": "Called"
+                }
             },
             "elevator-floor": {
                 "name": "Floor {id}"
@@ -303,7 +322,7 @@
                 "name": "Temperature {id}"
             },
             "thermostat-heattemp": {
-                "name": "Boiler Heat Water Temperature {id}"
+                "name": "Boiler Heating Water Temperature {id}"
             },
             "thermostat-hottemp": {
                 "name": "Boiler Hot Water Temperature {id}"
@@ -333,7 +352,58 @@
             },
             "virtual_gasvalve": {
                 "name": "Virtual Terminal"
+            },
+            "elevator-call": {
+                "name": "Call Status {id}"
             }
+        },
+        "button": {
+            "elevator": {
+                "name": "Call {id}"
+            }
+        },
+        "valve": {
+            "gasvalve": {
+                "name": "{id}"
+            }
+        }
+    },
+    "device": {
+        "wallpad": {
+            "name": "Kocom Wallpad"
+        },
+        "light": {
+            "name": "Light"
+        },
+        "lightcutoff": {
+            "name": "All Lights Off"
+        },
+        "outlet": {
+            "name": "Outlet"
+        },
+        "thermostat": {
+            "name": "Heating"
+        },
+        "airconditioner": {
+            "name": "Air Conditioner"
+        },
+        "ventilation": {
+            "name": "Ventilation"
+        },
+        "gasvalve": {
+            "name": "Gas Valve"
+        },
+        "virtual_gasvalve": {
+            "name": "Gas Valve"
+        },
+        "elevator": {
+            "name": "Elevator"
+        },
+        "motion": {
+            "name": "Motion Detector"
+        },
+        "airquality": {
+            "name": "Air Quality"
         }
     }
 }

@@ -1,0 +1,24 @@
+{
+    "entity": {
+        "button": {
+            "elevator": {"default": "mdi:elevator"}
+        },
+        "binary_sensor": {
+            "elevator-call": {"default": "mdi:bell-ring"},
+            "lightcutoff": {"default": "mdi:lightbulb-group-off"}
+        },
+        "sensor": {
+            "elevator-direction": {
+                "default": "mdi:elevator",
+                "state": {
+                    "idle": "mdi:elevator",
+                    "upward": "mdi:elevator-up",
+                    "downward": "mdi:elevator-down",
+                    "arrival": "mdi:door-open",
+                    "called": "mdi:bell-ring"
+                }
+            },
+            "elevator-floor": {"default": "mdi:layers"}
+        }
+    }
+}

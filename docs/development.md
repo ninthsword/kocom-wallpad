@@ -16,7 +16,7 @@ devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --python
 .venv/bin/python -B -m unittest discover -s tests -v
 ```
 
-Pyright는 로그북 설명 모듈 `logbook.py`를 포함한 18개 통합구성요소 모듈과 오프라인 회귀 테스트 모듈 전체를
+Pyright는 로그북 설명 모듈 `logbook.py`를 포함한 통합구성요소 모듈과 오프라인 회귀 테스트 모듈 전체를
 실제 개발 의존성을 기준으로 검사합니다. Config-flow 테스트와 `tests/test_climate_core_compat.py`는 프로토콜 shim과 분리된
 새 서브프로세스에서 실제 Home Assistant로 실행됩니다. 나머지 테스트는 좁은 범위의 Home Assistant shim과 가짜
 트랜스포트를 사용해 네트워크나 실제 장치 접근 없이 패킷 바이트, 확인 응답, 재연결,
