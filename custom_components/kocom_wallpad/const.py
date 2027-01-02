@@ -197,3 +197,4 @@ class SubType(IntEnum):
     TEMP = 10
     HUMIDITY = 11
     CALL = 12
+    UP = 13

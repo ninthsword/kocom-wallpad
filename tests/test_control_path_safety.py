@@ -3918,6 +3918,9 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["통신 상대를 식별하지 못했습니다: dest=5400, src=3603"],
                          [record.getMessage() for record in logs.records])
 
+    up = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.UP)
+    up_call = bytes.fromhex("aa5530bc0044ff5400010200000000000000860d0d")
+    up_ack = bytes.fromhex("aa5530dc00540044ff010200000000000000a60d0d")
     panel_call = bytes.fromhex("aa5530bc0044ff5400010100000000000000850d0d")
     panel_ack = bytes.fromhex("aa5530dc00540044ff010100000000000000a50d0d")
 
@@ -3961,7 +3964,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     feed(self.altered(self.panel_call, b3=0xDC, b10=direction))
                     self.assert_panel(*expected)
         self.assertFalse(self.gateway._elevator_call_polls)
-        self.assertEqual({"9-0_0-0", "9-0_0-1", "9-0_0-2", "9-0_0-12"},
+        self.assertEqual({"9-0_0-0", "9-0_0-1", "9-0_0-2", "9-0_0-12", "9-0_0-13"},
                          {device.key.unique_id for device in self.gateway.registry._states.values()})
         self.assertEqual([], self.connection.sent)
 
@@ -3976,7 +3979,7 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             )),
             *(self.altered(self.panel_ack, **change) for change in (
                 {"b2": 0x31}, {"b3": 0xDB}, {"b3": 0xE0}, {"b3": 0xBC}, {"b4": 1}, {"b8": 0}, {"b8": 1},
-                {"b9": 0}, {"b10": 0}, {"b10": 2},
+                {"b9": 0}, {"b10": 0}, {"b10": 3}, {"b10": 4}, {"b10": 0xFF},
             )),
             report[:18] + bytes((report[18] ^ 1,)) + report[19:],
         ]
@@ -3986,6 +3989,47 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.gateway._elevator_call_polls)
         # Ignored frames do not select the panel call either.
         self.assertEqual(self.request, self.gateway.controller.generate_command(self.key, "press")[0])
+
+        self.gateway.controller.feed(self.up_ack)
+        self.assert_call(True, "called")
+        self.assertTrue(self.device(self.gateway, self.up).state)
+        timer, raw = self.gateway._elevator_call_polls[0]
+        self.assertEqual(raw, self.up_ack)
+        self.assertAlmostEqual(timer.when() - asyncio.get_running_loop().time(), 3, delta=0.1)
+
+    async def test_panel_direction_must_match_the_pressed_button(self):
+        controller = self.gateway.controller
+        controller.feed(self.panel_report(0, 0))
+        self.start()
+        for key, request, ack, opposite in (
+            (self.up, self.up_call, self.up_ack, self.panel_ack),
+            (self.key, self.panel_call, self.panel_ack, self.up_ack),
+        ):
+            self.connection.sent.clear()
+            self.connection.on_send = lambda _packet, ack=ack: controller.feed(ack)
+            self.assertTrue(await self.gateway.async_send_action(key, "press"))
+            self.assertEqual([request], self.connection.sent)
+            self.assertEqual(request[18], sum(request[2:18]) % 256)
+            for reply in (opposite, request, self.panel_report(2, 8)):
+                self.connection.on_send = lambda _packet, reply=reply: controller.feed(reply)
+                with patch.object(gateway_module, "SEND_RETRY_MAX", 1):
+                    self.assertFalse(await self.gateway.async_send_action(key, "press"))
+
+    async def test_up_requires_panel_room_zero(self):
+        self.gateway.controller.feed(self.arrival)
+        self.start()
+        for line, room in (("wallpad", 0), ("auto", 0), ("panel", 1)):
+            self.gateway.elevator_line = line
+            key = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.UP)
+            self.assertFalse(KocomButton(self.gateway, DeviceState(key, Platform.BUTTON, {}, False)).available)
+            with self.assertRaises(ValueError):
+                self.gateway.controller.generate_command(key, "press")
+            with self.assertRaises(ValueError):
+                self.gateway.controller.build_expectation(key, "press")
+            with patch.object(self.gateway, "_async_queue_item", new=AsyncMock()) as queue:
+                self.assertFalse(await self.gateway.async_send_action(key, "press"))
+                queue.assert_not_awaited()
+        self.assertEqual([], self.connection.sent)
 
     async def test_unmapped_panel_direction_preserves_wallpad_call(self):
         controller = self.gateway.controller
@@ -4148,18 +4192,51 @@ class ElevatorRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.gateway.async_send_action(self.key, "press"))
             self.assertEqual(self.panel_call, self.connection.sent[-1])
 
+    async def test_auto_line_change_stops_elevator_call_before_retry(self):
+        self.gateway.elevator_line = "auto"
+        self.start()
+        panel = self.panel_report(3, 8)
+        for initial, changed, request in (
+            (panel, self.arrival, self.panel_call),
+            (self.arrival, panel, self.request),
+        ):
+            with self.subTest(request=request.hex()), patch.object(gateway_module, "SEND_RETRY_MAX", 2):
+                self.gateway.controller.feed(initial)
+                self.connection.sent.clear()
+                self.connection.on_send = lambda _packet, changed=changed: self.gateway.controller.feed(changed)
+                self.assertFalse(await self.gateway.async_send_action(self.key, "press"))
+                self.assertEqual([request], self.connection.sent)
+
+    async def test_auto_line_change_stops_elevator_call_during_bus_admission(self):
+        self.gateway.elevator_line = "auto"
+        self.gateway.controller.feed(self.panel_report(3, 8))
+        self.start()
+        self.connection.idle = False
+        entered, release, paused = self.pause(0.01)
+        with paused:
+            caller = asyncio.create_task(self.gateway.async_send_action(self.key, "press"))
+            await asyncio.wait_for(entered.wait(), 0.5)
+            self.gateway.controller.feed(self.arrival)
+            self.connection.idle = True
+            release.set()
+            self.assertFalse(await asyncio.wait_for(caller, 0.5))
+        self.assertEqual([], self.connection.sent)
+
     async def test_panel_expiry_of_an_acknowledgement_cannot_confirm_a_pending_call(self):
         gateway = self.gateway
-        with patch.object(gateway_module, "ELEVATOR_CALL_POLL_TIMEOUT_SEC", 0.02):
-            gateway.controller.feed(self.panel_ack)
-        _, predicate, _ = gateway.controller.generate_command(self.key, "press")
-        waiter = gateway._register_confirmation(self.key, predicate)
-        await asyncio.sleep(0.06)
-        self.assert_call(False, None)
-        self.assertEqual(self.panel_ack, self.device(gateway, self.key)._packet)
-        self.assertFalse(waiter.future.done())
-        gateway.controller.feed(self.panel_ack)
-        self.assertTrue(waiter.future.done())
+        for key, ack in ((self.key, self.panel_ack), (self.up, self.up_ack)):
+            with patch.object(gateway_module, "ELEVATOR_CALL_POLL_TIMEOUT_SEC", 0.02):
+                gateway.controller.feed(ack)
+            _, predicate, _ = gateway.controller.generate_command(key, "press")
+            waiter = gateway._register_confirmation(key, predicate)
+            await asyncio.sleep(0.06)
+            self.assert_call(False, None)
+            for button in (self.key, self.up):
+                self.assertFalse(self.device(gateway, button).state)
+                self.assertEqual(ack, self.device(gateway, button)._packet)
+            self.assertFalse(waiter.future.done())
+            gateway.controller.feed(ack)
+            self.assertTrue(waiter.future.done())
 
     async def test_unidentified_peers_warn_once_per_pair(self):
         pairs = ("54003600", "36005400", "540036ff")

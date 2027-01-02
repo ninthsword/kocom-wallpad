@@ -360,6 +360,12 @@
         "button": {
             "elevator": {
                 "name": "호출 {id}"
+            },
+            "elevator-down": {
+                "name": "하행 호출 {id}"
+            },
+            "elevator-up": {
+                "name": "상행 호출 {id}"
             }
         },
         "valve": {

@@ -121,6 +121,7 @@ class _CmdItem:
     boiler_observation: BoilerObservation | None = None
     target_preimage: ThermostatSettings | None = None
     target_superseded: bool = False
+    elevator_panel: bool | None = None
 
 
 @dataclass(slots=True)
@@ -1072,6 +1073,14 @@ class KocomGateway:
     def _is_device_selected(self, device_type: DeviceType) -> bool:
         return DEVICE_KIND_BY_TYPE.get(device_type) in self._connected_devices
 
+    def can_use_elevator_up(self, key: DeviceKey) -> bool:
+        if key.device_type != DeviceType.ELEVATOR or key.sub_type != SubType.UP or not self.controller.uses_panel_call(key):
+            return False
+        call_key = DeviceKey(DeviceType.ELEVATOR, key.room_index, 0, SubType.NONE)
+        if self.converter_id is not None:
+            return self.carries(call_key) and self.carries(key)
+        return all(self.carriers.get(button.unique_id) in (None, self) for button in (call_key, key))
+
     async def async_send_action(
         self,
         key: DeviceKey,
@@ -1082,11 +1091,16 @@ class KocomGateway:
     ) -> bool:
         if not self._is_device_selected(key.device_type):
             return False
-        if key.device_type == DeviceType.ELEVATOR and action != "press":
+        if key.device_type == DeviceType.ELEVATOR and (
+            action != "press" or key.sub_type not in (SubType.NONE, SubType.UP)
+            or (key.sub_type == SubType.NONE and self.converter_id is not None and not self.carries(key))
+            or (key.sub_type == SubType.UP and not self.can_use_elevator_up(key))
+        ):
             return False
         item = _CmdItem(
             key=key, action=action, kwargs=kwargs, context=context,
             connection_generation=self._connection_generation,
+            elevator_panel=self.controller.uses_panel_call(key) if key.device_type == DeviceType.ELEVATOR else None,
         )
         if (
             self._boiler_sources is not None and key.device_type == DeviceType.THERMOSTAT
@@ -1199,6 +1213,10 @@ class KocomGateway:
                 item.future.set_result(False)
             raise
 
+    def refresh_device_state(self, key: DeviceKey) -> None:
+        if (dev := self.registry.get(key)) is not None:
+            async_dispatcher_send(self.hass, self.async_signal_device_updated(key.unique_id), dev)
+
     def on_device_state(self, dev: DeviceState, *, is_report: bool = True) -> None:
         """Take over a decoded state; one the integration made itself is no report and claims nothing."""
         if not self._is_device_selected(dev.key.device_type):
@@ -1221,11 +1239,17 @@ class KocomGateway:
             if self._boiler_sources is not None:
                 self._check_boiler_rooms(self._pending_boiler_observations())
             self._primary_report_times[dev.key.key] = monotonic()
+        owns_call = True
+        if dev.key.device_type == DeviceType.ELEVATOR and dev.key.sub_type == SubType.UP:
+            call_key = DeviceKey(DeviceType.ELEVATOR, dev.key.room_index, 0, SubType.NONE)
+            owns_call = self.carries(call_key) or (
+                self.converter_id is None and self.carriers.get(call_key.unique_id) is None
+            )
         availability_changed = False
-        if is_live and dev.key.key not in self._live_device_keys:
+        if owns_call and is_live and dev.key.key not in self._live_device_keys:
             self._live_device_keys.add(dev.key.key)
             availability_changed = True
-        allow_insert = True
+        allow_insert = owns_call or is_known
         if dev.key.device_type in (DeviceType.LIGHT, DeviceType.OUTLET):
             allow_insert = bool(getattr(dev, "_is_register", True))
             if getattr(self, "_force_register_uid", None) == dev.key.unique_id or is_known:
@@ -1233,11 +1257,18 @@ class KocomGateway:
 
         is_new, changed = self.registry.upsert(dev, allow_insert=allow_insert)
         is_claimed = (
-            is_report and not self.carries(dev.key) and self.registry.get(dev.key) is not None
+            owns_call and is_report and not self.carries(dev.key) and self.registry.get(dev.key) is not None
             and (not is_known or (is_live and self.may_carry(dev.key)))
         )
         if is_claimed:
+            previous_carrier = self.carriers.get(dev.key.unique_id)
             self._claim(dev)
+            if dev.key.device_type == DeviceType.ELEVATOR and dev.key.sub_type == SubType.NONE:
+                up_key = DeviceKey(DeviceType.ELEVATOR, dev.key.room_index, 0, SubType.UP)
+                if previous_carrier is not None and previous_carrier is not self:
+                    previous_carrier.refresh_device_state(up_key)
+                if self.carries(up_key):
+                    self.refresh_device_state(up_key)
         if is_primary_report:
             if self._boiler_sources is not None:
                 self._check_boiler_rooms(self._pending_boiler_observations())
@@ -1336,7 +1367,8 @@ class KocomGateway:
             self._elevator_call_polls[room] = timer, raw
             return
         # Silence ends only the call session. Preserve the poll for restoration.
-        for dev in elevator_states(room, False, None):
+        panel = self.controller.uses_panel_call(DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.NONE))
+        for dev in elevator_states(room, False, None, include_up=panel):
             dev._packet = raw
             self.on_device_state(dev, is_report=False)
 
@@ -1626,7 +1658,7 @@ class KocomGateway:
         try:
             entities = er.async_entries_for_config_entry(er.async_get(self.hass), self.entry.entry_id)
             # Preserve unrelated rows' positions when inferring the line from legacy packets.
-            order = (SubType.NONE, SubType.CALL, SubType.FLOOR, SubType.DIRECTION)
+            order = (SubType.NONE, SubType.UP, SubType.CALL, SubType.FLOOR, SubType.DIRECTION)
             ranks = {str(subtype.value): rank for rank, subtype in enumerate(order)}
             slots = [i for i, row in enumerate(entities) if row.unique_id and row_device_type(row) == DeviceType.ELEVATOR]
             ordered = sorted(
@@ -1673,9 +1705,27 @@ class KocomGateway:
                 if key.unique_id == uid and self.registry.get(key) is None:
                     self.registry.upsert(DeviceState(key, Platform.BUTTON, {}, False))
 
+        # Restore UP only after the latest stored line has superseded stale packets.
+        call_key = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.NONE)
+        up_key = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.UP)
+        if (
+            self.carries(call_key) and self.controller.uses_panel_call(call_key)
+            and (call_dev := self.registry.get(call_key)) is not None
+        ):
+            claim = self.carriers.get(up_key.unique_id) is None and up_key.unique_id not in self.disabled_devices
+            if claim or (self.carries(up_key) and self.registry.get(up_key) is None):
+                up_dev = DeviceState(up_key, Platform.BUTTON, {}, False)
+                if hasattr(call_dev, "_packet"):
+                    up_dev._packet = call_dev._packet
+                if claim:
+                    self._claim(up_dev)
+                self.registry.upsert(up_dev)
+
         if any(peer.has_fixed_elevator for peer in self.peers):
             floor = DeviceState(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.FLOOR), Platform.SENSOR, {}, None)
-            for dev in [*elevator_states(0, None, None), floor]:
+            for dev in [*elevator_states(0, None, None, include_up=self.elevator_line == "panel"), floor]:
+                if dev.key.sub_type == SubType.UP and not self.carries(call_key):
+                    continue
                 if (
                     self.has_fixed_elevator and self.carriers.get(dev.key.unique_id) is None
                     and dev.key.unique_id not in self.disabled_devices
@@ -1708,7 +1758,13 @@ class KocomGateway:
         carrier = self.carriers.get(key.unique_id)
         return carrier is self or (
             self._is_device_selected(key.device_type) and self.conn._is_connected()
-            and (carrier is None or not carrier.is_device_state_confirmed(key))
+            and (
+                carrier is None or not carrier.is_device_state_confirmed(key)
+                or (
+                    key.device_type == DeviceType.ELEVATOR and key.sub_type == SubType.UP
+                    and not carrier.carries(DeviceKey(DeviceType.ELEVATOR, key.room_index, 0, SubType.NONE))
+                )
+            )
         )
 
     def _claim(self, dev: DeviceState) -> None:
@@ -1854,6 +1910,15 @@ class KocomGateway:
             and not self._stopping
             and self.conn._is_connected()
             and item.connection_generation == self._connection_generation
+            and (item.elevator_panel is None or self.controller.uses_panel_call(item.key) == item.elevator_panel)
+            and (
+                item.key.device_type != DeviceType.ELEVATOR
+                or (
+                    self.can_use_elevator_up(item.key)
+                    if item.key.sub_type == SubType.UP
+                    else (self.converter_id is None or self.carries(item.key))
+                )
+            )
             and (item.restore is None or self._is_current_restore(item))
         )
 
