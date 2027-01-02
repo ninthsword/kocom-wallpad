@@ -59,6 +59,7 @@ RELEASE = "cutoff_release_after_light"
 LIGHT = DeviceKey(DeviceType.LIGHT, 1, 0, SubType.NONE)
 ROOM = DeviceKey(DeviceType.THERMOSTAT, 1, 0, SubType.NONE)
 CALL = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.NONE)
+UP = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.UP)
 COOLER = DeviceKey(DeviceType.AIRCONDITIONER, 2, 0, SubType.NONE)
 
 
@@ -1551,9 +1552,12 @@ def _assert_elevator_house(hass, old, ids, before):
     rows = _rows(hass, entry)
     ids["call"] = ids["call"].replace("switch.", "button.")
     assert rows[f"9-0_0-0:{MAIN}"][1] == ids["call"]
+    assert _row(hass, ids["call"]).name == "승강기 호출"
+    up = rows[f"9-0_0-13:{MAIN}"][1]
+    assert up.startswith("button.") and _carrier(hass, up) == FIRST
     status = rows[f"9-0_0-12:{MAIN}"][1]
     assert _carrier(hass, status) == FIRST and status.startswith("binary_sensor.")
-    assert {uid: row for uid, row in rows.items() if uid not in (f"9-0_0-0:{MAIN}", f"9-0_0-12:{MAIN}")} == {
+    assert {uid: row for uid, row in rows.items() if uid not in (f"9-0_0-0:{MAIN}", f"9-0_0-12:{MAIN}", f"9-0_0-13:{MAIN}")} == {
         (uid.replace(FIRST, MAIN) if uid[0] == "9" else uid): row for uid, row in before.items()
         if not uid.startswith("9-0_0-0:")
     }
@@ -2476,6 +2480,9 @@ def test_both_locale_files_have_the_same_keys():
         keys(json.loads((folder / name).read_text(encoding="utf-8"))) for name in ("en.json", "ko.json")
     )
     assert english == korean
+    buttons = json.loads((folder.parent / "icons.json").read_text(encoding="utf-8"))["entity"]["button"]
+    for key in ("elevator", "elevator-down", "elevator-up"):
+        assert buttons[key] == {"default": f"mdi:{key}"}
 
 
 @pytest.mark.asyncio
@@ -3020,6 +3027,159 @@ WALLPAD_CALL = _packet("30bc0001004400010000000000000000")
 STATUS = DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.CALL)
 
 
+def _assert_up_provided(hass, entry, gateway, expected):
+    assert (gateway.registry.get(UP) is not None) == expected
+    assert (UP.key in running_converters(hass, entry).entities) == expected
+    if expected:
+        assert _state(hass, _entity(hass, entry, UP)).state == "unknown"
+    else:
+        assert f"{UP.unique_id}:{MAIN}" not in _rows(hass, entry)
+
+
+async def _press_up(hass, rig, gateway):
+    async def reply(connection, packet):
+        rig.writes[connection.host].append(packet)
+        gateway.controller.feed(_packet("30dc00540044ff010200000000000000"))
+        return len(packet)
+
+    with patch.object(AsyncConnection, "send", reply):
+        await hass.services.async_call("button", "press", {"entity_id": _entity(hass, rig.entry, UP)}, blocking=True)
+    assert rig.writes[gateway.host] == [_packet("30bc0044ff5400010200000000000000")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("language", "down", "up", "generic"), [
+    ("ko", "하행 호출", "상행 호출", "호출"),
+    ("en", "Call Down", "Call Up", "Call"),
+])
+@pytest.mark.parametrize("custom", [None, "우리 호출"])
+async def test_auto_buttons_follow_line_without_activity_change(hass, rig, language, down, up, generic, custom):
+    hass.config.language = language
+    entry = rig.entry
+    await _setup(hass, entry)
+    main = _running(hass, entry)[MAIN]
+    await _feed(hass, main, PANEL_IDLE)
+    call_id, up_id = (_entity(hass, entry, key) for key in (CALL, UP))
+    prefix = "엘리베이터" if language == "ko" else "Elevator"
+    assert _state(hass, up_id).name == f"{prefix} {up} 0-0"
+    if custom:
+        er.async_get(hass).async_update_entity(call_id, name=custom)
+        await hass.async_block_till_done()
+    for packet, panel in ((PANEL_IDLE, True), (ELEVATOR, False), (PANEL_IDLE, True)):
+        await _feed(hass, main, packet)
+        row = _row(hass, call_id)
+        assert row.translation_key == ("elevator-down" if panel else "elevator")
+        assert row.name == custom
+        assert row.original_name == f"{down if panel else generic} 0-0"
+        if not custom:
+            assert _state(hass, call_id).name == f"{prefix} {row.original_name}"
+        assert _state(hass, up_id).state == ("unknown" if panel else "unavailable")
+        if not panel:
+            await hass.services.async_call("button", "press", {"entity_id": up_id}, blocking=True)
+            assert not await main.async_send_action(UP, "press")
+            assert not rig.writes[MAIN]
+    await _press_up(hass, rig, main)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("regain", [False, True])
+async def test_up_follows_call_after_identical_panel_reports(hass, rig, regain):
+    main, peer = await _two(hass, rig)
+    await _feed(hass, main, PANEL_IDLE)
+    up_id = _entity(hass, rig.entry, UP)
+    assert main.carries(CALL) and main.carries(UP)
+    await _disconnect(hass, main)
+    await _feed(hass, peer, ELEVATOR)
+    await _reconnect(hass, main)
+    await _feed(hass, main, PANEL_IDLE)
+    assert peer.carries(CALL) and main.carries(UP)
+    assert not main.is_device_state_confirmed(UP)
+    assert _state(hass, up_id).state == "unavailable"
+
+    if regain:
+        await _disconnect(hass, peer)
+    owner, other = (main, peer) if regain else (peer, main)
+    await _feed(hass, owner, PANEL_IDLE)
+    assert owner.carries(CALL) and owner.carries(UP)
+    assert _state(hass, up_id).state == "unknown"
+    await _press_up(hass, rig, owner)
+    assert not rig.writes[other.host]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [CALL, UP])
+@pytest.mark.parametrize("retry", [False, True])
+async def test_elevator_stops_when_call_moves_before_write_or_retry(hass, rig, key, retry):
+    peer, panel = await _two(hass, rig, elevator_line="panel")
+    assert panel.can_use_elevator_up(UP)
+
+    def idle():
+        if not retry and panel.carries(CALL):
+            peer.controller.feed(ELEVATOR)
+            return False
+        return True
+
+    async def send(connection, packet):
+        rig.writes[connection.host].append(packet)
+        peer.controller.feed(ELEVATOR)
+        raise OSError
+
+    with (
+        patch.object(panel, "is_idle", idle),
+        patch.object(AsyncConnection, "send", send),
+        patch.object(gateway_module, "SEND_RETRY_MAX", 2),
+    ):
+        assert not await panel.async_send_action(key, "press")
+        assert peer.carries(CALL) and panel.carries(UP)
+        assert len(rig.writes[panel.host]) == int(retry)
+        rig.writes[panel.host].clear()
+        with patch.object(panel, "_async_queue_item") as queue:
+            assert not await panel.async_send_action(key, "press")
+            queue.assert_not_called()
+        assert not rig.writes[panel.host]
+
+
+@pytest.mark.asyncio
+async def test_up_requires_the_live_call_carrier(hass, rig):
+    main, peer = await _two(hass, rig)
+    await _feed(hass, main, ELEVATOR)
+    call_id = _entity(hass, rig.entry, CALL)
+    er.async_get(hass).async_update_entity(call_id, name="우리 호출")
+    await _feed(hass, peer, PANEL_IDLE)
+    _assert_up_provided(hass, rig.entry, peer, False)
+    assert not peer.carries(UP) and not await peer.async_send_action(UP, "press")
+    assert not rig.writes[FIRST]
+    await _disconnect(hass, main)
+    await _feed(hass, peer, PANEL_IDLE)
+    assert peer.carries(CALL) and peer.carries(UP)
+    row = _row(hass, call_id)
+    assert (row.name, row.translation_key, row.original_name) == ("우리 호출", "elevator-down", "하행 호출 0-0")
+    await _press_up(hass, rig, peer)
+    await _disconnect(hass, peer)
+    main.conn._connected = True
+    main._sync_connection_availability()
+    await _feed(hass, main, ELEVATOR)
+    assert main.carries(CALL)
+    row = _row(hass, call_id)
+    assert (row.name, row.translation_key, row.original_name) == ("우리 호출", "elevator", "호출 0-0")
+    peer.conn._connected = True
+    peer._sync_connection_availability()
+    await hass.async_block_till_done()
+    assert _state(hass, _entity(hass, rig.entry, UP)).state == "unavailable"
+    assert not await peer.async_send_action(UP, "press")
+    assert len(rig.writes[FIRST]) == 1 and not rig.writes[MAIN]
+
+
+@pytest.mark.asyncio
+async def test_fixed_panel_cannot_split_the_call_buttons(hass, rig):
+    await _setup(hass, rig.entry)
+    await _feed(hass, _running(hass, rig.entry)[MAIN], ELEVATOR)
+    await _add(hass, rig.entry, FIRST, elevator_line="panel")
+    main, peer = (_running(hass, rig.entry)[host] for host in (MAIN, FIRST))
+    assert main.carries(CALL) and not peer.carries(UP)
+    _assert_up_provided(hass, rig.entry, peer, False)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("packet", "expected"), [(PANEL_IDLE, PANEL_CALL), (ELEVATOR, WALLPAD_CALL)])
 async def test_migrated_button_uses_switch_seed_with_disabled_sensors(hass, rig, packet, expected):
@@ -3035,6 +3195,7 @@ async def test_migrated_button_uses_switch_seed_with_disabled_sensors(hass, rig,
         cache.append((State(sensor.entity_id, "unknown"), {"packet": stale.hex()}))
     mock_restore_cache_with_extra_data(hass, cache)
     await _setup(hass, entry)
+    _assert_up_provided(hass, entry, _running(hass, entry)[MAIN], packet == PANEL_IDLE)
     assert _state(hass, "binary_sensor.lift_call").state == "unknown"
     with patch.object(gateway_module, "SEND_RETRY_MAX", 1), pytest.raises(HomeAssistantError):
         await hass.services.async_call("button", "press", {"entity_id": "button.lift"}, blocking=True)
@@ -3154,7 +3315,31 @@ async def test_ac_temperature_service_applies_one_final_state(hass, rig):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("persisted", [False, True])
+@pytest.mark.parametrize("rooms", [[0], [], [4]])
+async def test_existing_up_row_follows_stored_line(hass, rig, rooms):
+    entry = rig.entry
+    registry = er.async_get(hass)
+    call, up = (
+        registry.async_get_or_create("button", DOMAIN, f"{key.unique_id}:{MAIN}", config_entry=entry)
+        for key in (CALL, UP)
+    )
+    mock_restore_cache_with_extra_data(hass, [
+        (State(call.entity_id, "unknown"), {"packet": ELEVATOR.hex(), "device_storage": {"panel_elevators": rooms}}),
+        (State(up.entity_id, "unknown"), {"packet": PANEL_IDLE.hex()}),
+    ])
+    await _setup(hass, entry)
+    main = _running(hass, entry)[MAIN]
+    assert _row(hass, up.entity_id).id == up.id
+    assert (main.registry.get(UP) is not None) == (0 in rooms)
+    assert (UP.key in running_converters(hass, entry).entities) == (0 in rooms)
+    if 0 in rooms:
+        assert _state(hass, up.entity_id).state == "unknown"
+    else:
+        assert _unprovided(hass, up.entity_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persisted", [None, [0], [], [4, False, True, "0"]])
 async def test_restore_keeps_elevator_slots_and_uses_latest_storage(hass, rig, persisted):
     entry = rig.entry
     registry = er.async_get(hass)
@@ -3164,8 +3349,8 @@ async def test_restore_keeps_elevator_slots_and_uses_latest_storage(hass, rig, p
                             ("binary_sensor", STATUS.unique_id), ("button", CALL.unique_id))
     ]
     storage: dict[str, object] = {"ventil_modes": ["air purification", "unknown", "auto"]}
-    if persisted:
-        storage["panel_elevators"] = [4, False, True, "0"]
+    if persisted is not None:
+        storage["panel_elevators"] = persisted
     cache = {}
     for index, (row, packet) in enumerate(zip(rows, (PANEL_IDLE, REPORT, ELEVATOR, ELEVATOR, ELEVATOR), strict=True)):
         saved = {"packet": packet.hex(), "device_storage": storage if index == 1 else {}}
@@ -3175,7 +3360,9 @@ async def test_restore_keeps_elevator_slots_and_uses_latest_storage(hass, rig, p
         await _setup(hass, entry)
     assert [call.args[1] for call in lookup.call_args_list] == [rows[i].entity_id for i in (4, 1, 3, 2, 0)]
     controller = _running(hass, entry)[MAIN].controller
-    assert controller._panel_elevators == ({4} if persisted else {0})
+    panel = persisted is None or persisted == [0]
+    assert controller._panel_elevators == ({0} if panel else {4} if persisted else set())
+    _assert_up_provided(hass, entry, _running(hass, entry)[MAIN], panel)
     assert controller._device_storage["ventil_modes"] == ["air_purification", "auto"]
     assert storage["ventil_modes"] == ["air purification", "unknown", "auto"]
 

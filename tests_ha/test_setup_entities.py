@@ -559,6 +559,8 @@ async def test_fan_first_and_later_known_presets_reach_real_consumer(hass, first
 
 ELEVATOR_REQUEST = bytes.fromhex("aa5530bc0001004400010000000000000000320d0d")
 ELEVATOR_ARRIVAL = bytes.fromhex("aa5530bc0001004400000331320000000000970d0d")
+PANEL_UP_CALL = bytes.fromhex("aa5530bc0044ff5400010200000000000000860d0d")
+PANEL_UP_ACK = bytes.fromhex("aa5530dc00540044ff010200000000000000a60d0d")
 PANEL_ELEVATOR_CALL = bytes.fromhex("aa5530bc0044ff5400010100000000000000850d0d")
 PANEL_ELEVATOR_ACK = bytes.fromhex("aa5530dc00540044ff010100000000000000a50d0d")
 PANEL_ELEVATOR_ARRIVAL = bytes.fromhex("aa5530bc005400440001030c000000000000940d0d")
@@ -590,6 +592,8 @@ async def restored_elevator(hass, packet=ELEVATOR_ARRIVAL):
         unique_id = entity.unique_id
         assert unique_id is not None
         registered = registry.async_get_or_create(platform, DOMAIN, unique_id, config_entry=entry)
+        if subtype == SubType.NONE:
+            registry.async_update_entity(registered.entity_id, name="우리 호출", translation_key="elevator")
         ids[subtype] = registered.entity_id
         cache.append((State(registered.entity_id, "unknown"), saved))
     mock_restore_cache_with_extra_data(hass, cache)
@@ -634,8 +638,8 @@ async def restored_elevator(hass, packet=ELEVATOR_ARRIVAL):
             await hass.async_block_till_done()
 
 
-async def elevator_service(hass, ids):
-    await hass.services.async_call("button", "press", {"entity_id": ids[SubType.NONE]}, blocking=True)
+async def elevator_service(hass, ids, subtype=SubType.NONE):
+    await hass.services.async_call("button", "press", {"entity_id": ids[subtype]}, blocking=True)
     await hass.async_block_till_done()
 
 
@@ -655,17 +659,20 @@ def elevator_rows(hass, entry):
 def fixed_elevator_ids(hass, entry):
     rows = elevator_rows(hass, entry)
     subtypes = (SubType.NONE, SubType.CALL, SubType.DIRECTION, SubType.FLOOR)
+    if entry.data.get("elevator_line") == "panel":
+        subtypes = (*subtypes, SubType.UP)
     expected = {subtype: f"9-0_0-{subtype.value}:wallpad.invalid" for subtype in subtypes}
     assert set(rows) == set(expected.values())
     return {subtype: rows[uid].entity_id for subtype, uid in expected.items()}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("line", "request_frame", "response", "states"), [
-    ("wallpad", ELEVATOR_REQUEST, ELEVATOR_ARRIVAL, ["off", "arrival", "12"]),
-    ("panel", PANEL_ELEVATOR_CALL, PANEL_ELEVATOR_ACK, ["on", "called", "unknown"]),
+@pytest.mark.parametrize(("line", "subtype", "request_frame", "response", "states"), [
+    ("wallpad", SubType.NONE, ELEVATOR_REQUEST, ELEVATOR_ARRIVAL, ["off", "arrival", "12"]),
+    ("panel", SubType.NONE, PANEL_ELEVATOR_CALL, PANEL_ELEVATOR_ACK, ["on", "called", "unknown"]),
+    ("panel", SubType.UP, PANEL_UP_CALL, PANEL_UP_ACK, ["on", "called", "unknown"]),
 ])
-async def test_fixed_elevator_calls_before_any_report(hass, line, request_frame, response, states):
+async def test_fixed_elevator_calls_before_any_report(hass, line, subtype, request_frame, response, states):
     entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, "elevator_line": line})
     entry.add_to_hass(hass)
     sent = []
@@ -683,8 +690,8 @@ async def test_fixed_elevator_calls_before_any_report(hass, line, request_frame,
             return len(data)
 
         with patch.object(AsyncConnection, "send", reply):
-            await elevator_service(hass, ids)
-        assert sent == [request_frame]
+            await elevator_service(hass, ids, subtype)
+            assert sent == [request_frame]
         assert elevator_states(hass, ids) == states
         assert await hass.config_entries.async_unload(entry.entry_id)
 
@@ -774,7 +781,11 @@ async def test_fixed_elevator_first_report_is_shown_and_saved(hass, timing):
 
 
 @pytest.mark.asyncio
-async def test_packetless_elevator_reload_keeps_registry_rows(hass):
+@pytest.mark.parametrize("reloads", [
+    ({}, {"elevator_line": "auto"}, {"elevator_line": "panel", "connected_devices": ["light"]}),
+    ({"elevator_line": "wallpad"},),
+], ids=["panel-auto", "panel-wallpad"])
+async def test_packetless_elevator_reload_keeps_registry_rows(hass, reloads):
     entry = MockConfigEntry(domain=DOMAIN, data={"host": "wallpad.invalid", "port": 8899, "elevator_line": "panel"})
     entry.add_to_hass(hass)
     sent = []
@@ -784,12 +795,18 @@ async def test_packetless_elevator_reload_keeps_registry_rows(hass):
         await _settle(hass)
         ids = fixed_elevator_ids(hass, entry)
         rows = {uid: row.id for uid, row in elevator_rows(hass, entry).items()}
-        for settings in ({}, {"elevator_line": "auto"}, {"elevator_line": "panel", "connected_devices": ["light"]}):
+        for settings in reloads:
             hass.config_entries.async_update_entry(entry, data={**entry.data, **settings})
             assert await hass.config_entries.async_reload(entry.entry_id)
             await _settle(hass)
             assert rows == {uid: row.id for uid, row in elevator_rows(hass, entry).items()}
-            if not settings:
+            if settings.get("elevator_line") == "wallpad":
+                row = er.async_get(hass).async_get(ids[SubType.NONE])
+                assert row is not None and row.translation_key == "elevator"
+                assert hass.states.get(ids[SubType.UP]).state == "unavailable"
+                gateway = next(iter(entry.runtime_data.running.values()))
+                assert gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.UP)) is None
+            elif not settings:
                 assert elevator_states(hass, ids) == ["unknown"] * 3
             else:
                 gateway = next(iter(entry.runtime_data.running.values()))
@@ -824,13 +841,25 @@ async def test_restored_legacy_elevator_request_packet_allows_first_call(hass):
 
 
 @pytest.mark.asyncio
-async def test_restored_panel_elevator_sends_the_panel_call(hass):
+@pytest.mark.parametrize(("subtype", "request_frame", "ack"), [
+    (SubType.NONE, PANEL_ELEVATOR_CALL, PANEL_ELEVATOR_ACK),
+    (SubType.UP, PANEL_UP_CALL, PANEL_UP_ACK),
+])
+async def test_restored_panel_elevator_sends_the_panel_call(hass, subtype, request_frame, ack):
     async with restored_elevator(hass, PANEL_ELEVATOR_ARRIVAL) as (gateway, ids, sent, response, _connected):
         assert elevator_states(hass, ids) == ["unknown", "unknown", "unknown"]
         assert not gateway._elevator_call_polls
-        response[0] = PANEL_ELEVATOR_ACK
-        await elevator_service(hass, ids)
-        assert sent == [PANEL_ELEVATOR_CALL]
+        registry = er.async_get(hass)
+        row = registry.async_get(ids[SubType.NONE])
+        assert row is not None
+        assert (row.name, row.translation_key) == ("우리 호출", "elevator-down")
+        ids[SubType.UP] = registry.async_get_entity_id("button", DOMAIN, "9-0_0-13:wallpad.invalid")
+        up = gateway.registry.get(DeviceKey(DeviceType.ELEVATOR, 0, 0, SubType.UP))
+        assert up is not None and up._packet == PANEL_ELEVATOR_ARRIVAL
+        assert hass.states.get(ids[SubType.UP]).state == "unknown"
+        response[0] = ack
+        await elevator_service(hass, ids, subtype)
+        assert sent == [request_frame]
         assert elevator_states(hass, ids) == ["on", "called", "unknown"]
         gateway.controller.feed(PANEL_ELEVATOR_ARRIVAL)
         await hass.async_block_till_done()

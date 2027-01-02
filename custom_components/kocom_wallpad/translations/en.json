@@ -360,6 +360,12 @@
         "button": {
             "elevator": {
                 "name": "Call {id}"
+            },
+            "elevator-down": {
+                "name": "Call Down {id}"
+            },
+            "elevator-up": {
+                "name": "Call Up {id}"
             }
         },
         "valve": {

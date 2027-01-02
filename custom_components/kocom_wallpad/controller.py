@@ -77,11 +77,13 @@ def normalize_ventil_modes(storage: dict[str, Any]) -> None:
         del storage["ventil_modes"]
 
 
-def elevator_states(room: int, active: bool | None, motion: str | None) -> list[DeviceState]:
+def elevator_states(room: int, active: bool | None, motion: str | None, *, include_up: bool = False) -> list[DeviceState]:
     """Keep call confirmation, call status and direction on the same report."""
     key = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.NONE)
-    return [
-        DeviceState(key, Platform.BUTTON, {}, active),
+    states = [DeviceState(key, Platform.BUTTON, {}, active)]
+    if include_up and room == 0:
+        states.append(DeviceState(replace(key, sub_type=SubType.UP), Platform.BUTTON, {}, active))
+    return [*states,
         DeviceState(replace(key, sub_type=SubType.CALL), Platform.BINARY_SENSOR, {}, active),
         DeviceState(replace(key, sub_type=SubType.DIRECTION), Platform.SENSOR, {
             "device_class": SensorDeviceClass.ENUM, "options": list(ELEVATOR_DIRECTIONS),
@@ -488,6 +490,7 @@ class KocomController:
         ):
             return
 
+        line_changed = False
         dev_state = None
         if device_type == DeviceType.LIGHT:
             if frame.dev_room == 0xFF:
@@ -505,7 +508,13 @@ class KocomController:
         elif device_type == DeviceType.GASVALVE:
             dev_state = self._handle_gasvalve(frame)
         elif device_type == DeviceType.ELEVATOR:
+            call_key = DeviceKey(DeviceType.ELEVATOR, frame.dev_room, 0, SubType.NONE)
+            was_panel = self.uses_panel_call(call_key)
             dev_state = self._handle_elevator(frame)
+            line_changed = (
+                not getattr(self.gateway, "_restore_mode", False) and frame.dev_room == 0
+                and self.uses_panel_call(call_key) != was_panel
+            )
         elif device_type == DeviceType.MOTION:
             dev_state = self._handle_motion(frame)
         elif device_type == DeviceType.AIRQUALITY:
@@ -524,6 +533,9 @@ class KocomController:
         else:
             dev_state._packet = packet
             self.gateway.on_device_state(dev_state)
+        if line_changed and (refresh := getattr(self.gateway, "refresh_device_state", None)):
+            for subtype in (SubType.NONE, SubType.UP):
+                refresh(DeviceKey(DeviceType.ELEVATOR, 0, 0, subtype))
             
     def _handle_cutoff_switch(self, frame: PacketFrame) -> DeviceState | None:
         if frame.is_from_or_to_panel:
@@ -808,13 +820,13 @@ class KocomController:
             return dev
 
     @staticmethod
-    def _is_panel_call_ack(frame: PacketFrame) -> bool:
+    def _is_panel_call_ack(frame: PacketFrame, direction: int | None = None) -> bool:
         return (
             0xDC <= frame.raw[3] <= 0xDF
             and frame.dest == ENTRANCE_PANEL
             and frame.src == PANEL_ELEVATOR_CALL
             and frame.command == 0x01
-            and frame.payload[0] == 0x01
+            and (frame.payload[0] in (0x01, 0x02) if direction is None else frame.payload[0] == direction)
         )
 
     def _handle_panel_elevator(self, frame: PacketFrame) -> list[DeviceState]:
@@ -847,13 +859,15 @@ class KocomController:
 
         self._panel_elevators.add(room)
         active = motion in ("called", "downward", "upward")
-        if not getattr(self.gateway, "_restore_mode", False):
+        restoring = bool(getattr(self.gateway, "_restore_mode", False))
+        if not restoring:
             self._device_storage["panel_elevators"] = sorted(self._panel_elevators)
             if active:
                 self.gateway.on_elevator_call_poll(room, frame.raw)
             else:
                 self.gateway.cancel_elevator_call_poll(room)
-        states = elevator_states(room, active, motion)
+        panel = self.uses_panel_call(DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.NONE))
+        states = elevator_states(room, active, motion, include_up=not restoring and panel)
         label = None
         if floor:
             self._device_storage["available_floor"] = True
@@ -879,6 +893,7 @@ class KocomController:
         restoring = getattr(self.gateway, "_restore_mode", False)
         room = frame.dev_room
         self._panel_elevators.discard(room)
+        include_up = not restoring and self.uses_panel_call(DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.NONE))
         if not restoring:
             self._device_storage["panel_elevators"] = sorted(self._panel_elevators)
         if (
@@ -900,7 +915,7 @@ class KocomController:
             on_poll = getattr(self.gateway, "on_elevator_call_poll", None)
             if not restoring and on_poll:
                 on_poll(room, frame.raw)
-            return elevator_states(room, True, motion)
+            return elevator_states(room, True, motion, include_up=include_up)
 
         # Even a moving report supersedes polling. Silence after it cannot end motion.
         if not restoring and frame.dest == b"\x01\x00" and frame.src[0] == 0x44 and frame.command == 0:
@@ -911,7 +926,7 @@ class KocomController:
         code = frame.payload[0]
         active = code in (1, 2) or (code != 3 and frame.packet_type == 0x0D)
         motion = "called" if code == 0 and active else ELEVATOR_DIRECTION_MAP.get(code)
-        states = elevator_states(room, active, motion)
+        states = elevator_states(room, active, motion, include_up=include_up)
         key = DeviceKey(DeviceType.ELEVATOR, room, 0, SubType.FLOOR)
         state = None
         if frame.payload[1] != 0x00:
@@ -1002,22 +1017,29 @@ class KocomController:
             return self._match_key_and(key, _off), CMD_CONFIRM_TIMEOUT
         return self._match_key_and(key, lambda _d: False), CMD_CONFIRM_TIMEOUT
 
-    def _uses_panel_call(self, key: DeviceKey) -> bool:
+    def uses_panel_call(self, key: DeviceKey) -> bool:
         # Only room 0 has a known panel call.
         if key.room_index != 0:
             return False
         line = getattr(self.gateway, "elevator_line", "auto")
         return line == "panel" or (line == "auto" and 0 in self._panel_elevators)
 
-    def _expect_for_elevator(self, key: DeviceKey, action: str) -> tuple[Predicate, float]:
-        if action != "press" or key.sub_type != SubType.NONE:
+    def _elevator_call_direction(self, key: DeviceKey, action: str, panel: bool) -> int:
+        if (
+            action != "press" or key.sub_type not in (SubType.NONE, SubType.UP)
+            or (key.sub_type == SubType.UP and not panel)
+        ):
             raise ValueError(f"엘리베이터에서 지원하지 않는 동작입니다: {action}")
-        panel = self._uses_panel_call(key)
+        return 0x02 if key.sub_type == SubType.UP else 0x01
+
+    def _expect_for_elevator(self, key: DeviceKey, action: str) -> tuple[Predicate, float]:
+        panel = self.uses_panel_call(key)
+        direction = self._elevator_call_direction(key, action, panel)
 
         def reported(dev: DeviceState) -> bool:
             raw = getattr(dev, "_packet", None)
             if (
-                key.sub_type != SubType.NONE
+                key.sub_type not in (SubType.NONE, SubType.UP)
                 or key.device_index != 0
                 or not isinstance(raw, bytes)
                 or len(raw) != PACKET_LEN
@@ -1031,7 +1053,7 @@ class KocomController:
             frame = PacketFrame(raw)
             if panel:
                 # An expiry republishes the last frame, but with the switch off.
-                return dev.state is True and self._is_panel_call_ack(frame)
+                return dev.state is True and self._is_panel_call_ack(frame, direction=direction)
             peer = bytes((0x44, key.room_index))
             if (frame.dest, frame.src) not in ((b"\x01\x00", peer), (peer, b"\x01\x00")):
                 return False
@@ -1161,17 +1183,17 @@ class KocomController:
                 raise ValueError(f"가스 밸브에서 지원하지 않는 동작입니다: {action}")
             command = bytes([0x02])
         elif device_type == DeviceType.ELEVATOR:
-            if action != "press" or key.sub_type != SubType.NONE:
-                raise ValueError(f"엘리베이터에서 지원하지 않는 동작입니다: {action}")
+            panel = self.uses_panel_call(key)
+            direction = self._elevator_call_direction(key, action, panel)
             dest_dev = bytes([0x01])
             dest_room = bytes([0x00])
             src_dev = bytes([0x44])
             src_room = bytes([room_index & 0xFF])
             command = bytes([0x01])
-            if self._uses_panel_call(key):
+            if panel:
                 dest_dev, dest_room = PANEL_ELEVATOR_CALL[:1], PANEL_ELEVATOR_CALL[1:]
                 src_dev, src_room = ENTRANCE_PANEL[:1], ENTRANCE_PANEL[1:]
-                data[0] = 0x01
+                data[0] = direction
         else:
             raise ValueError(f"명령을 생성할 수 없는 기기 유형입니다: {device_type}")
 

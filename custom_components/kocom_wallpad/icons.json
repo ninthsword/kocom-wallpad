@@ -1,7 +1,9 @@
 {
     "entity": {
         "button": {
-            "elevator": {"default": "mdi:elevator"}
+            "elevator": {"default": "mdi:elevator"},
+            "elevator-down": {"default": "mdi:elevator-down"},
+            "elevator-up": {"default": "mdi:elevator-up"}
         },
         "binary_sensor": {
             "elevator-call": {"default": "mdi:bell-ring"},
